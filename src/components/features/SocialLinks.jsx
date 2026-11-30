@@ -9,13 +9,6 @@ const PLATFORMS = [
   { id: 'telegram', name: 'Telegram', url: 'https://t.me/tradehub', color: '#26A5E4' },
 ];
 
-const DOCUMENTS = [
-  { label: 'Resume / CV (PDF)', url: 'https://curriculum-vitae-alex.netlify.app/Alex_Olajide_CV.pdf', download: true },
-  { label: 'Cover Letter (PDF)', url: 'https://curriculum-vitae-alex.netlify.app/Hiring_Team_Letter.pdf' },
-  { label: 'Interactive CV', url: 'https://curriculum-vitae-alex.netlify.app/cv.html' },
-  { label: 'Engineering Case Studies', url: 'https://curriculum-vitae-alex.netlify.app/case-studies.html' },
-];
-
 function PlatformIcon({ id }) {
   const common = {
     viewBox: '0 0 24 24',
@@ -94,23 +87,6 @@ export default function SocialLinks() {
             <PlatformIcon id={p.id} />
           </a>
         ))}
-      </div>
-      <div className="social-links-documents">
-        <h4 className="social-links-documents-title">Documents &amp; Case Studies</h4>
-        <div className="social-links-document-list">
-          {DOCUMENTS.map((doc) => (
-            <a
-              key={doc.label}
-              className="social-links-document"
-              href={doc.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              download={doc.download || undefined}
-            >
-              {doc.label}
-            </a>
-          ))}
-        </div>
       </div>
     </section>
   );
