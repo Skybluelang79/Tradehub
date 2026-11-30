@@ -41,6 +41,7 @@ const io = new Server(server, {
     methods: ['GET', 'POST'],
   },
 });
+app.locals.io = io;
 
 const frontendDist = join(__dirname, '..', 'dist');
 if (process.env.NODE_ENV === 'production' && fs.existsSync(frontendDist)) {
@@ -59,6 +60,17 @@ const activeCalls = new Map();
 function isConversationMember(conversationId, userId) {
   const conv = db.prepare('SELECT buyer_id, seller_id FROM conversations WHERE id = ?').get(conversationId);
   return !!conv && (conv.buyer_id === userId || conv.seller_id === userId);
+}
+
+function isSupportAdmin(user) {
+  if (user.isAdmin) return true;
+  return !!db.prepare('SELECT is_admin FROM users WHERE id = ?').get(user.id)?.is_admin;
+}
+
+function canJoinSupportThread(threadId, user) {
+  const thread = db.prepare('SELECT user_id FROM support_tickets WHERE id = ?').get(threadId);
+  if (!thread) return false;
+  return thread.user_id === user.id || isSupportAdmin(user);
 }
 
 function otherParticipant(conversation, userId) {
@@ -168,7 +180,7 @@ io.use((socket, next) => {
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    const user = db.prepare('SELECT id, name, avatar FROM users WHERE id = ?').get(decoded.userId);
+    const user = db.prepare('SELECT id, name, avatar, is_admin AS isAdmin FROM users WHERE id = ?').get(decoded.userId);
     if (!user) return next(new Error('User not found'));
     socket.user = user;
     next();
@@ -199,6 +211,26 @@ io.on('connection', (socket) => {
 
   socket.on('leave_conversation', (conversationId) => {
     socket.leave(`conv:${conversationId}`);
+  });
+
+  socket.on('support_join', (threadId) => {
+    if (!canJoinSupportThread(threadId, socket.user)) {
+      socket.emit('support_error', { error: 'Not authorized to join this support conversation' });
+      return;
+    }
+    socket.join(`support:${threadId}`);
+  });
+
+  socket.on('support_leave', (threadId) => {
+    socket.leave(`support:${threadId}`);
+  });
+
+  socket.on('support_typing', ({ threadId } = {}) => {
+    if (!threadId || !canJoinSupportThread(threadId, socket.user)) return;
+    socket.to(`support:${threadId}`).emit('support_typing', {
+      threadId,
+      senderRole: isSupportAdmin(socket.user) ? 'admin' : 'user',
+    });
   });
 
   socket.on('send_message', ({ conversationId, text, encrypted, ciphertext, iv, type = 'text', attachments = [], replyTo }) => {

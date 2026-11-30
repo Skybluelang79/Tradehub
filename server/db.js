@@ -835,8 +835,22 @@ function applySchema() {
       message TEXT NOT NULL,
       contact_email TEXT DEFAULT '',
       status TEXT NOT NULL DEFAULT 'open',
+      context TEXT DEFAULT 'general',
+      handoff INTEGER DEFAULT 0,
+      assigned_admin_id TEXT,
+      last_message_at TEXT,
       created_at TEXT DEFAULT (datetime('now')),
       updated_at TEXT DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS support_messages (
+      id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      sender_id TEXT NOT NULL,
+      sender_role TEXT NOT NULL DEFAULT 'user',
+      text TEXT NOT NULL,
+      read_at TEXT,
+      created_at TEXT DEFAULT (datetime('now'))
     );
 
     -- One-time codes for signing in with a phone number instead of an email.
@@ -879,6 +893,8 @@ function applySchema() {
     );
 
     CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets(user_id);
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status);
+    CREATE INDEX IF NOT EXISTS idx_support_messages_thread ON support_messages(thread_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_phone_otp_phone ON phone_otp_codes(phone);
     CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user ON webauthn_credentials(user_id);
     CREATE INDEX IF NOT EXISTS idx_webauthn_challenges_expiry ON webauthn_challenges(expires_at);
@@ -1085,6 +1101,11 @@ ensureColumn('messages', 'deleted_for_sender', 'INTEGER DEFAULT 0');
   ensureColumn('conversations', 'is_secure', 'INTEGER DEFAULT 0');
   ensureColumn('users', 'phone_verified', 'INTEGER DEFAULT 0');
   ensureColumn('promotions', 'updated_at', 'TEXT');
+
+  ensureColumn('support_tickets', 'context', "TEXT DEFAULT 'general'");
+  ensureColumn('support_tickets', 'handoff', 'INTEGER DEFAULT 0');
+  ensureColumn('support_tickets', 'assigned_admin_id', 'TEXT');
+  ensureColumn('support_tickets', 'last_message_at', 'TEXT');
 
   db.exec(`
     UPDATE user_settings SET currency = 'NGN' WHERE currency IS NULL OR currency = '' OR currency = 'USD';
