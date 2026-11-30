@@ -256,8 +256,11 @@ def send_message(conversation_id: str, user: dict = Depends(require_user), body:
 
     is_file = msg_type == "file"
     is_call = msg_type == "call"
+    has_cipher = isinstance(ciphertext, str) and bool(ciphertext) and isinstance(iv, str) and bool(iv)
 
-    if not is_call and not text and not is_file:
+    if encrypted and not has_cipher:
+        raise HTTPException(status_code=400, detail={"error": "Ciphertext and IV are required for encrypted messages"})
+    if not is_call and not is_file and not (encrypted and has_cipher) and not (text or "").strip():
         raise HTTPException(status_code=400, detail={"error": "Message text required"})
     if is_file and (not isinstance(attachments, list) or len(attachments) == 0):
         raise HTTPException(status_code=400, detail={"error": "Attachments required for file messages"})
@@ -268,15 +271,15 @@ def send_message(conversation_id: str, user: dict = Depends(require_user), body:
     if _is_blocked(user["id"], _other_participant(conversation, user["id"])):
         raise HTTPException(status_code=403, detail={"error": "Message blocked"})
 
-    trimmed = (text or "").strip()
-    if has_offplatform_contact(trimmed):
+    trimmed = "" if encrypted else (text or "").strip()
+    if trimmed and not encrypted and has_offplatform_contact(trimmed):
         raise HTTPException(status_code=400, detail={"error": OFF_PLATFORM_MESSAGE})
     message_id = str(uuid.uuid4())
     db.run(
         "INSERT INTO messages (id, conversation_id, sender_id, text, encrypted, ciphertext, iv, type, reply_to_id) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
-            message_id, conversation_id, user["id"], "" if is_file else trimmed,
+            message_id, conversation_id, user["id"], "" if (is_file or encrypted) else trimmed,
             1 if encrypted else 0, ciphertext or None, iv or None, msg_type, reply_to or None,
         ),
     )

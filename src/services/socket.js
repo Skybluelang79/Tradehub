@@ -81,7 +81,7 @@ export function sendMessage(
 ) {
   socket?.emit('send_message', {
     conversationId,
-    text,
+    text: options.encrypted ? '' : text,
     encrypted: !!options.encrypted,
     ciphertext: options.ciphertext || null,
     iv: options.iv || null,

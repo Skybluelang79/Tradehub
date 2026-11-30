@@ -62,7 +62,8 @@ def _provider_profile(provider: str, token: str) -> dict:
         )
     except httpx.HTTPError:
         raise HTTPException(status_code=401, detail={"error": "Invalid Facebook token"})
-    if r.status_code != 200 or not (r.json().get("data") or {}).get("is_valid"):
+    debug_data = (r.json().get("data") or {}) if r.status_code == 200 else {}
+    if not debug_data.get("is_valid") or str(debug_data.get("app_id")) != str(app_id):
         raise HTTPException(status_code=401, detail={"error": "Invalid Facebook token"})
 
     try:

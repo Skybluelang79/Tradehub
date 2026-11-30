@@ -820,7 +820,7 @@ const [items, setItems] = useState([]);
     setMessages((prev) => {
       const byId = new Map((prev[conversationId] || []).map((m) => [m.id, m]));
       for (const m of incoming) {
-        if (m && m.id && !byId.has(m.id)) byId.set(m.id, m);
+        if (m && m.id) byId.set(m.id, m);
       }
       const merged = [...byId.values()].sort(
         (a, b) => new Date(a.time || 0).getTime() - new Date(b.time || 0).getTime()

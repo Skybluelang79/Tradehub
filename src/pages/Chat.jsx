@@ -202,9 +202,9 @@ export default function Chat() {
   const { user, isAuthenticated } = useAuth();
   const { addToast } = useToast();
   const {
-    getOrCreateKeyPair,
-    initConversationEncryption,
+    ensureConversationEncryption,
     encrypt,
+    decrypt,
     isConversationEncrypted,
     getFingerprint,
     trustKey,
@@ -329,6 +329,22 @@ export default function Chat() {
 
   const currentUserId = user?.id;
 
+  const decodeServerMessage = useCallback(async (raw, conversationId) => {
+    const mapped = mapServerMessage(raw);
+    if (mapped.encrypted && mapped.ciphertext && mapped.iv) {
+      if (isConversationEncrypted(conversationId)) {
+        try {
+          mapped.text = await decrypt(conversationId, mapped.ciphertext, mapped.iv);
+        } catch {
+          mapped.text = 'Unable to decrypt message';
+        }
+      } else if (!mapped.text) {
+        mapped.text = 'Waiting for encryption key…';
+      }
+    }
+    return mapped;
+  }, [decrypt, isConversationEncrypted]);
+
   // Connect socket on mount
   useEffect(() => {
     if (!isAuthenticated || !user) return;
@@ -369,19 +385,17 @@ export default function Chat() {
 
   // Listen for socket messages and add to AppContext
   useEffect(() => {
-    const handler = (e) => {
+    const handler = async (e) => {
       const message = e.detail;
-      // Add message to AppContext messages state
+      const conversationId = message.conversation_id;
+      const mapped = await decodeServerMessage(message, conversationId);
       window.dispatchEvent(new CustomEvent('app_add_message', {
-        detail: {
-          conversationId: message.conversation_id,
-          message: mapServerMessage(message),
-        },
+        detail: { conversationId, message: mapped },
       }));
     };
     window.addEventListener('socket_new_message', handler);
     return () => window.removeEventListener('socket_new_message', handler);
-  }, []);
+  }, [decodeServerMessage]);
 
   // Join/leave conversation rooms
   useEffect(() => {
@@ -418,17 +432,18 @@ export default function Chat() {
     let cancelled = false;
     setHistoryLoading(true);
     api.chat.messages(selectedConversation)
-      .then((data) => {
+      .then(async (data) => {
         if (cancelled) return;
         const list = Array.isArray(data?.messages) ? data.messages : [];
-        hydrateMessages(selectedConversation, list.map(mapServerMessage));
+        const mapped = await Promise.all(list.map((m) => decodeServerMessage(m, selectedConversation)));
+        if (!cancelled) hydrateMessages(selectedConversation, mapped);
       })
       .catch(() => {})
       .finally(() => {
         if (!cancelled) setHistoryLoading(false);
       });
     return () => { cancelled = true; };
-  }, [selectedConversation, isAuthenticated, hydrateMessages]);
+  }, [selectedConversation, isAuthenticated, hydrateMessages, decodeServerMessage]);
 
   // Encryption init
   useEffect(() => {
@@ -445,26 +460,33 @@ export default function Chat() {
     (async () => {
       setEncInitializing(true);
       try {
-        const conv = conversations.find((c) => c.id === selectedConversation);
-        if (!conv) return;
-        const otherUserId = conv.participants.find((p) => p !== currentUserId);
-
-        const myKp = await getOrCreateKeyPair(currentUserId);
-        const otherKp = await getOrCreateKeyPair(`sim_${otherUserId}`);
-
-        if (!cancelled) {
-          await initConversationEncryption(selectedConversation, currentUserId, otherUserId, myKp.privateKey, otherKp.publicKey);
-          setEncReady(true);
-        }
+        const result = await ensureConversationEncryption(selectedConversation);
+        if (!cancelled) setEncReady(!!result);
       } catch (err) {
         console.error('Encryption init failed:', err);
+        if (!cancelled) setEncReady(false);
       } finally {
         if (!cancelled) setEncInitializing(false);
       }
     })();
 
     return () => { cancelled = true; };
-  }, [selectedConversation, conversations, currentUserId, getOrCreateKeyPair, initConversationEncryption, isConversationEncrypted]);
+  }, [selectedConversation, currentUserId, ensureConversationEncryption, isConversationEncrypted]);
+
+  useEffect(() => {
+    if (!selectedConversation || !encReady) return;
+    const pending = (messages[selectedConversation] || []).filter(
+      (m) => m.encrypted && m.text === 'Waiting for encryption key…'
+    );
+    if (!pending.length) return;
+    Promise.all(pending.map(async (m) => {
+      try {
+        return { ...m, text: await decrypt(selectedConversation, m.ciphertext, m.iv) };
+      } catch {
+        return { ...m, text: 'Unable to decrypt message' };
+      }
+    })).then((decoded) => hydrateMessages(selectedConversation, decoded));
+  }, [encReady, selectedConversation, messages, decrypt, hydrateMessages]);
 
   // Typing indicator logic
   const handleTypingStart = useCallback(() => {
@@ -573,7 +595,9 @@ export default function Chat() {
         try {
           encMeta = await encrypt(selectedConversation, plaintext);
         } catch (err) {
-          console.error('Encryption failed, sending plaintext:', err);
+          console.error('Encryption failed, message not sent:', err);
+          addToast('Encryption failed — message not sent', 'error');
+          return;
         }
       }
 
@@ -588,7 +612,7 @@ export default function Chat() {
       if (encMeta) {
         localMessageId = sendMessage(selectedConversation, plaintext, encMeta, sendOptions);
         if (canUseSocket) {
-          socketSendMessage(selectedConversation, plaintext, {
+          socketSendMessage(selectedConversation, '', {
             type,
             encrypted: true,
             ciphertext: encMeta.ciphertext,
@@ -597,7 +621,7 @@ export default function Chat() {
           });
         } else {
           await persistViaRest({
-            text: plaintext,
+            text: '',
             type,
             encrypted: true,
             ciphertext: encMeta.ciphertext,

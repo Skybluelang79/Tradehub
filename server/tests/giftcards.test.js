@@ -122,7 +122,7 @@ describe('Gift Mall purchasing', () => {
     const created = await supertest(app)
       .post('/api/payments/gift-cards/purchase-intent')
       .set('Authorization', `Bearer ${buyerToken}`)
-      .send({ brandId: sellable.id, amountCents: 20000 });
+      .send({ brandId: sellable.id, amountCents: 10000 });
     expect(created.status).toBe(200);
 
     const verify = await supertest(app)

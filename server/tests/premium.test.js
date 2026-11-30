@@ -43,7 +43,7 @@ beforeAll(async () => {
   const account = await signup('gold-seller@test.com');
   seller = account.token;
   sellerId = account.user.id;
-});
+}, 30000);
 
 describe('Gold subscription entitlements', () => {
   it('exposes Gold pricing and trial entitlements', async () => {

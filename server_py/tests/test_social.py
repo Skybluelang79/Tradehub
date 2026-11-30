@@ -2,6 +2,7 @@ import uuid
 
 from fastapi.testclient import TestClient
 
+from app import db
 from app.main import app
 
 client = TestClient(app)
@@ -206,3 +207,34 @@ def test_message_notification_created():
 def test_notifications_requires_auth():
     assert client.get("/api/notifications").status_code == 401
     assert client.get("/api/notifications/unread/count").status_code == 401
+
+
+def test_encrypted_message_stores_no_plaintext():
+    res = client.post(
+        f"/api/chat/{conversation_id}/messages",
+        json={
+            "text": "contact me at secret@example.com",
+            "encrypted": True,
+            "ciphertext": "Y2lwaGVydGV4dA==",
+            "iv": "aXY=",
+        },
+        headers=auth(BUYER_TOKEN),
+    )
+    assert res.status_code == 201, res.text
+    message = res.json()["message"]
+    assert message["text"] == ""
+    assert message["encrypted"] is True
+    row = db.get("SELECT text, ciphertext, iv FROM messages WHERE id = ?", (message["id"],))
+    assert row["text"] == ""
+    assert row["ciphertext"] == "Y2lwaGVydGV4dA=="
+    assert row["iv"] == "aXY="
+
+
+def test_encrypted_message_requires_ciphertext():
+    res = client.post(
+        f"/api/chat/{conversation_id}/messages",
+        json={"text": "secret", "encrypted": True},
+        headers=auth(BUYER_TOKEN),
+    )
+    assert res.status_code == 400
+    assert "Ciphertext and IV" in res.json()["error"]

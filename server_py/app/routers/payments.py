@@ -27,7 +27,7 @@ logger = logging.getLogger("tradehub")
 
 router = APIRouter()
 
-ALLOW_DEMO_PAYMENTS = config.DEMO_MODE or not config.IS_PRODUCTION
+ALLOW_DEMO_PAYMENTS = config.DEMO_MODE and not config.IS_PRODUCTION
 
 # Paystack's NGN minimum for card charges is ₦50 (5000 kobo); a ₦1 charge is
 # rejected with a 400. The nominal amount is refunded after the card is saved.
@@ -1294,6 +1294,21 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
 # ---- Verification ---------------------------------------------------------------
 
 
+def _expected_payment_minor_units(txns):
+    currency = str(txns[0].get("currency") or DEFAULT_CURRENCY).upper()
+    if any(str(t.get("currency") or DEFAULT_CURRENCY).upper() != currency for t in txns):
+        return None, None
+
+    credit_total = sum(int(t.get("credit_cents") or 0) for t in txns)
+    order_id = txns[0].get("order_id")
+    order = db.get("SELECT total_cents FROM orders WHERE id = ?", (order_id,)) if order_id else None
+    if order is not None:
+        expected = int(order["total_cents"] or 0) - credit_total
+    else:
+        expected = sum(int(round(float(t["amount"]) * 100)) - int(t.get("credit_cents") or 0) for t in txns)
+    return max(0, expected), currency
+
+
 @router.post("/verify/{reference}")
 def verify_payment(reference: str, user: dict = Depends(require_user)):
     try:
@@ -1319,7 +1334,11 @@ def verify_payment(reference: str, user: dict = Depends(require_user)):
                 "transactionIds": [t["id"] for t in txns],
             }
 
-        demo = not is_paystack_configured() and str(txns[0].get("paystack_reference") or "").startswith("demo_")
+        demo = (
+            ALLOW_DEMO_PAYMENTS
+            and not is_paystack_configured()
+            and str(txns[0].get("paystack_reference") or "").startswith("demo_")
+        )
         if demo:
             for txn in active:
                 db.run("UPDATE transactions SET status = 'pending' WHERE id = ?", (txn["id"],))
@@ -1339,6 +1358,18 @@ def verify_payment(reference: str, user: dict = Depends(require_user)):
         status = verified.get("status")
         if status != "success":
             raise HTTPException(status_code=400, detail={"error": f"Payment not successful ({status})"})
+
+        expected_minor, expected_currency = _expected_payment_minor_units(active)
+        try:
+            paid_minor = int(verified.get("amount"))
+        except (TypeError, ValueError):
+            paid_minor = None
+        paid_currency = str(verified.get("currency") or "").upper()
+        if expected_minor is None or paid_minor != expected_minor or paid_currency != expected_currency:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "Verified payment amount or currency does not match the transaction"},
+            )
 
         for txn in active:
             db.run("UPDATE transactions SET status = 'pending' WHERE id = ?", (txn["id"],))
@@ -1392,9 +1423,15 @@ def expire_awaiting_payment(txn):
 
 
 def finalize_completed(txn):
-    if not txn or txn["status"] == "completed":
+    if not txn or txn["status"] != "pending":
         return False
-    db.run("UPDATE transactions SET status = 'completed', completed_at = datetime('now') WHERE id = ?", (txn["id"],))
+    claimed = db.run(
+        "UPDATE transactions SET status = 'completed', completed_at = datetime('now') "
+        "WHERE id = ? AND status = 'pending'",
+        (txn["id"],),
+    )
+    if not claimed.get("changes"):
+        return False
     db.run("UPDATE items SET status = 'sold' WHERE id = ?", (txn["item_id"],))
     log_payment_event(txn["id"], txn["buyer_id"], "escrow_released", "Payment released to seller", "info")
 
@@ -1442,6 +1479,22 @@ def refund_txn(txn, opts=None):
 
     credit_cents = txn.get("credit_cents") or 0
     was_completed = txn["status"] == "completed"
+    currency = txn.get("currency") or DEFAULT_CURRENCY
+
+    if not opts.get("skip_gateway") and txn.get("paystack_reference") \
+            and not str(txn["paystack_reference"]).startswith("demo_") and is_paystack_configured():
+        amount_minor = to_minor_units(max(0, round(txn["amount"] * 100) - credit_cents) / 100, currency)
+        if amount_minor > 0:
+            try:
+                paystack.refund(
+                    txn["paystack_reference"],
+                    amount_minor=amount_minor,
+                    currency=currency,
+                )
+            except Exception as err:
+                logger.error("Paystack refund failed for %s: %s", txn["id"], err)
+                log_payment_event(txn["id"], txn["buyer_id"], "refund_gateway_error", str(err), "error")
+                raise
 
     if credit_cents > 0:
         restore_credit(txn["buyer_id"], credit_cents)
@@ -1451,7 +1504,7 @@ def refund_txn(txn, opts=None):
     if was_completed:
         w = db.get("SELECT * FROM wallets WHERE user_id = ?", (txn["seller_id"],))
         if w and (w["lifetime_cents"] > 0 or w["available_cents"] > 0):
-            amount_cents = round(convert(txn["amount"], txn.get("currency") or DEFAULT_CURRENCY, "NGN") * 100)
+            amount_cents = round(convert(txn["amount"], currency, "NGN") * 100)
             fee_cents = round(amount_cents * get_fee_rate_for_seller(txn["seller_id"]))
             net_cents = amount_cents - fee_cents
             available = max(0, w["available_cents"] - net_cents)
@@ -1462,16 +1515,6 @@ def refund_txn(txn, opts=None):
             )
         if txn.get("promo_code"):
             release_promo(txn["promo_code"])
-
-    if not opts.get("skip_gateway") and txn.get("paystack_reference") \
-            and not str(txn["paystack_reference"]).startswith("demo_") and is_paystack_configured():
-        try:
-            amount_minor = to_minor_units(max(0, round(txn["amount"] * 100) - credit_cents) / 100, txn.get("currency") or DEFAULT_CURRENCY)
-            if amount_minor > 0:
-                paystack.refund(transaction=txn["paystack_reference"], amount_minor=amount_minor, currency=txn.get("currency") or DEFAULT_CURRENCY)
-        except Exception as err:
-            logger.error("Paystack refund failed for %s: %s", txn["id"], err)
-            log_payment_event(txn["id"], txn["buyer_id"], "refund_gateway_error", str(err), "error")
 
     db.run("UPDATE transactions SET status = 'refunded', completed_at = NULL WHERE id = ?", (txn["id"],))
     db.run("UPDATE items SET status = 'active' WHERE id = ?", (txn["item_id"],))

@@ -182,3 +182,13 @@ def test_upload_image():
         headers=auth(token),
     )
     assert bad.status_code == 400
+
+
+def test_upload_rejects_svg_attachment():
+    token, _ = signup("SVG Uploader")
+    res = client.post(
+        "/api/upload/attachment",
+        files={"file": ("evil.svg", b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>", "image/svg+xml")},
+        headers=auth(token),
+    )
+    assert res.status_code == 400, res.text

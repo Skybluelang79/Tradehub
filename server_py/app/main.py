@@ -148,6 +148,17 @@ app.include_router(support.admin_router, prefix="/api/admin/support")
 app.include_router(ai.router, prefix="/api/ai")
 app.include_router(vision.router, prefix="/api/vision")
 
+@app.middleware("http")
+async def harden_uploads(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/uploads/"):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        if request.url.path.lower().endswith((".svg", ".html", ".xml")):
+            response.headers["Content-Disposition"] = "attachment"
+            response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    return response
+
+
 # Uploaded media is served from the same origin so the relative /uploads/...
 # URLs stored in the database keep working in every deployment.
 os.makedirs(config.UPLOADS_DIR, exist_ok=True)

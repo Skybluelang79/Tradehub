@@ -5,7 +5,14 @@ from fastapi.testclient import TestClient
 
 from app import db
 from app.main import app
-from app.routers.payments import expire_awaiting_payment, get_wallet
+from app.paystack import PaystackError
+from app.routers import payments as payments_router
+from app.routers.payments import (
+    expire_awaiting_payment,
+    finalize_completed,
+    get_wallet,
+    refund_txn,
+)
 
 client = TestClient(app)
 
@@ -371,3 +378,86 @@ def test_expire_awaiting_payment_restores_credit():
     assert expire_awaiting_payment(txn) is True
     assert db.get("SELECT status FROM transactions WHERE id = ?", (txn_id,))["status"] == "expired"
     assert db.get("SELECT credit_cents FROM wallets WHERE user_id = ?", (BUYER_ID,))["credit_cents"] == 150000
+
+
+def test_verify_rejects_amount_mismatch(monkeypatch):
+    item = make_item(SELLER_TOKEN, price=3000)
+    intent = client.post(
+        "/api/payments/create-intent",
+        json={"itemId": item["id"], "method": "card"},
+        headers=auth(BUYER_TOKEN),
+    ).json()
+    txn_id = intent["transactionId"]
+    reference = f"PS_MISMATCH_{txn_id}"
+    db.run(
+        "UPDATE transactions SET status = 'awaiting_payment', paystack_reference = ? WHERE id = ?",
+        (reference, txn_id),
+    )
+
+    monkeypatch.setattr(payments_router, "is_paystack_configured", lambda: True)
+    calls = []
+
+    def fake_verify(ref):
+        calls.append(ref)
+        return {"status": "success", "amount": 1, "currency": "NGN"}
+
+    monkeypatch.setattr(payments_router.paystack, "verify_transaction", fake_verify)
+
+    res = client.post(f"/api/payments/verify/{reference}", headers=auth(BUYER_TOKEN))
+    assert res.status_code == 400, res.text
+    assert "amount or currency" in res.json()["error"]
+    assert calls == [reference]
+    txn = db.get("SELECT * FROM transactions WHERE id = ?", (txn_id,))
+    assert txn["status"] == "awaiting_payment"
+
+
+def test_refund_does_not_mark_refunded_when_gateway_fails(monkeypatch):
+    item = make_item(SELLER_TOKEN, price=2000)
+    intent = client.post(
+        "/api/payments/create-intent",
+        json={"itemId": item["id"], "method": "card"},
+        headers=auth(BUYER_TOKEN),
+    ).json()
+    txn_id = intent["transactionId"]
+    client.post(f"/api/payments/transactions/{txn_id}/confirm-receipt", headers=auth(BUYER_TOKEN))
+    before = db.get("SELECT * FROM wallets WHERE user_id = ?", (SELLER_ID,))
+
+    reference = f"PS_REFUND_FAIL_{txn_id}"
+    db.run("UPDATE transactions SET paystack_reference = ? WHERE id = ?", (reference, txn_id))
+    monkeypatch.setattr(payments_router, "is_paystack_configured", lambda: True)
+    calls = []
+
+    def fake_refund(ref, amount_minor=None, currency=None):
+        calls.append((ref, amount_minor, currency))
+        raise PaystackError("refund declined")
+
+    monkeypatch.setattr(payments_router.paystack, "refund", fake_refund)
+
+    with pytest.raises(PaystackError):
+        refund_txn(db.get("SELECT * FROM transactions WHERE id = ?", (txn_id,)))
+
+    assert calls == [(reference, 200000, "NGN")]
+    txn = db.get("SELECT * FROM transactions WHERE id = ?", (txn_id,))
+    assert txn["status"] == "completed"
+    after = db.get("SELECT * FROM wallets WHERE user_id = ?", (SELLER_ID,))
+    assert after["available_cents"] == before["available_cents"]
+    assert db.get("SELECT status FROM items WHERE id = ?", (item["id"],))["status"] == "sold"
+
+
+def test_finalize_completed_is_idempotent():
+    item = make_item(SELLER_TOKEN, price=1000)
+    intent = client.post(
+        "/api/payments/create-intent",
+        json={"itemId": item["id"], "method": "card"},
+        headers=auth(BUYER_TOKEN),
+    ).json()
+    txn_id = intent["transactionId"]
+    stale = db.get("SELECT * FROM transactions WHERE id = ?", (txn_id,))
+    before = db.get("SELECT * FROM wallets WHERE user_id = ?", (SELLER_ID,))
+
+    assert finalize_completed(stale) is True
+    assert finalize_completed(stale) is False
+
+    after = db.get("SELECT * FROM wallets WHERE user_id = ?", (SELLER_ID,))
+    assert after["available_cents"] > before["available_cents"]
+    assert db.get("SELECT status FROM transactions WHERE id = ?", (txn_id,))["status"] == "completed"

@@ -7,7 +7,7 @@ import sys
 import time
 import uuid
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
 from .. import config, db
 from ..ai import AI_PROMPT_DEFAULTS, AI_PROVIDERS, ai_config, has_llm
@@ -26,6 +26,16 @@ ADMIN_ID = "admin-1"
 USER_STATUSES = ["active", "suspended", "banned"]
 
 _START_TIME = time.time()
+_ADMIN_LOGIN_ATTEMPTS = {}
+_ADMIN_LOGIN_WINDOW_SECONDS = 900
+_ADMIN_LOGIN_MAX_FAILURES = 10
+
+
+def _recent_admin_failures(ip):
+    now = time.time()
+    recent = [t for t in _ADMIN_LOGIN_ATTEMPTS.get(ip, []) if now - t < _ADMIN_LOGIN_WINDOW_SECONDS]
+    _ADMIN_LOGIN_ATTEMPTS[ip] = recent
+    return recent
 
 
 def _log_audit(admin_id, action, entity_type, entity_id=None, details=None):
@@ -116,11 +126,18 @@ def _replace_database(buffer):
 
 
 @router.post("/login")
-def admin_login(body: dict = Body(...)):
+def admin_login(request: Request, body: dict = Body(...)):
     email = body.get("email")
     password = body.get("password")
-    if email != ADMIN_EMAIL or password != config.ADMIN_PASSWORD:
+    forwarded = request.headers.get("x-forwarded-for") if request else None
+    ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request and request.client else "unknown")
+    recent = _recent_admin_failures(ip)
+    if len(recent) >= _ADMIN_LOGIN_MAX_FAILURES:
+        raise HTTPException(status_code=429, detail={"error": "Too many failed admin login attempts"})
+    if not secrets.compare_digest(str(email), ADMIN_EMAIL) or not secrets.compare_digest(str(password or ""), config.ADMIN_PASSWORD):
+        recent.append(time.time())
         raise HTTPException(status_code=401, detail={"error": "Invalid admin credentials"})
+    _ADMIN_LOGIN_ATTEMPTS.pop(ip, None)
     admin_id = ensure_admin_row()
     # Carry the same `isAdmin` claim the Node backend signs, so an admin token
     # issued here is still accepted if the frontend is later pointed at the

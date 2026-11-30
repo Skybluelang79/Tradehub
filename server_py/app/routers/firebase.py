@@ -31,9 +31,13 @@ def firebase_signup(body: dict = Body(...)):
 
     uid = decoded.get("uid")
     email = (decoded.get("email") or "").lower()
+    if not uid or not email or not decoded.get("email_verified"):
+        raise HTTPException(status_code=401, detail={"error": "Verified Firebase email required"})
 
     user = db.get("SELECT * FROM users WHERE firebase_uid = ? OR email = ?", (uid, email))
     if user:
+        if user.get("firebase_uid") and user["firebase_uid"] != uid:
+            raise HTTPException(status_code=409, detail={"error": "Firebase account already linked to another user"})
         if not user.get("firebase_uid"):
             db.run(
                 "UPDATE users SET firebase_uid = ?, auth_provider = ? WHERE id = ?",
@@ -72,10 +76,19 @@ def firebase_link(user: dict = Depends(require_user), body: dict = Body(...)):
     decoded = verify_firebase_token(id_token)
     if not decoded:
         raise HTTPException(status_code=401, detail={"error": "Invalid Firebase token"})
+    uid = decoded.get("uid")
+    if not uid or not decoded.get("email_verified"):
+        raise HTTPException(status_code=401, detail={"error": "Verified Firebase email required"})
+    existing = db.get(
+        "SELECT id FROM users WHERE firebase_uid = ? AND id != ?",
+        (uid, user["id"]),
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail={"error": "Firebase account already linked to another user"})
 
     db.run(
         "UPDATE users SET firebase_uid = ?, auth_provider = ? WHERE id = ?",
-        (decoded.get("uid"), "firebase", user["id"]),
+        (uid, "firebase", user["id"]),
     )
     return {"success": True, "message": "Firebase account linked"}
 

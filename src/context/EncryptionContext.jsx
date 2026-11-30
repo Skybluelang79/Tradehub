@@ -101,6 +101,13 @@ export function EncryptionProvider({ children }) {
     return { key, fingerprint };
   }, [authUser?.id, getOrCreateKeyPair]);
 
+  const ensureConversationEncryption = useCallback(async (conversationId) => {
+    if (!conversationId || !authUser?.id) return null;
+    const { publicKey, peerId } = await api.chat.peerPublicKey(conversationId);
+    if (peerId === authUser?.id) return null;
+    return initConversationEncryption(conversationId, publicKey);
+  }, [authUser?.id, initConversationEncryption]);
+
   const encrypt = useCallback(async (conversationId, plaintext) => {
     const key = sharedKeys[conversationId];
     if (!key) throw new Error('Encryption not initialized for this conversation');
@@ -138,6 +145,7 @@ export function EncryptionProvider({ children }) {
     syncPublicKey,
     hasIdentity,
     initConversationEncryption,
+    ensureConversationEncryption,
     encrypt,
     decrypt,
     isConversationEncrypted,

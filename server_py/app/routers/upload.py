@@ -18,7 +18,7 @@ except OSError:
 IMAGE_EXTS = {".jpeg", ".jpg", ".png", ".gif", ".webp"}
 IMAGE_MIMES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 
-IMAGE_TYPES = ["jpeg", "jpg", "png", "gif", "webp", "bmp", "svg"]
+IMAGE_TYPES = ["jpeg", "jpg", "png", "gif", "webp", "bmp"]
 DOC_TYPES = ["pdf", "doc", "docx", "xls", "xlsx", "csv", "txt", "rtf", "ppt", "pptx", "odt"]
 ARCHIVE_TYPES = ["zip", "rar", "7z", "tar", "gz"]
 AUDIO_TYPES = ["mp3", "m4a", "wav", "ogg", "aac", "opus", "webm"]
@@ -82,6 +82,8 @@ def _validate_image(file):
 def _validate_attachment(file):
     ext = _ext_no_dot(file.filename)
     mime = _mime(file)
+    if ext == "svg" or mime.lower() == "image/svg+xml":
+        raise HTTPException(status_code=400, detail={"error": "File type not supported for chat attachments"})
     allowed = IMAGE_TYPES + DOC_TYPES + ARCHIVE_TYPES + AUDIO_TYPES + VIDEO_TYPES
     family_matches = (
         (mime.startswith("image/") and ext in IMAGE_TYPES)

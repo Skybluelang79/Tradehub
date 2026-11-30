@@ -1,6 +1,7 @@
 import logging
 import uuid
 from datetime import timedelta
+from urllib.parse import quote
 
 import bcrypt
 from fastapi import APIRouter, Depends, HTTPException
@@ -197,7 +198,7 @@ def signup_verify(body: dict = Body(...)):
     email = f"phone-{phone}@users.tradehub.app"
     if db.get("SELECT id FROM users WHERE email = ?", (email,)):
         raise HTTPException(status_code=409, detail={"error": "That number already has a TradeHub account"})
-    avatar = f"https://api.dicebear.com/7.x/avataaars/svg?seed={encodeURIComponent(name)}"
+    avatar = f"https://api.dicebear.com/7.x/avataaars/svg?seed={quote(name, safe='')}"
     unusable_password = bcrypt.hashpw(str(uuid.uuid4()).encode("utf-8") + b"\0" + str(uuid.uuid4()).encode("utf-8"), bcrypt.gensalt(rounds=10)).decode("utf-8")
     db.run(
         "INSERT INTO users (id, name, username, email, password, avatar, phone, phone_verified, auth_provider) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'phone')",

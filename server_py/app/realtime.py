@@ -146,7 +146,7 @@ async def _send_message(sid, data):
     data = data or {}
     conversation_id = data.get("conversationId")
     text = data.get("text")
-    encrypted = data.get("encrypted")
+    encrypted = bool(data.get("encrypted"))
     ciphertext = data.get("ciphertext")
     iv = data.get("iv")
     msg_type = data.get("type") or "text"
@@ -154,7 +154,12 @@ async def _send_message(sid, data):
     reply_to = data.get("replyTo")
 
     is_file = msg_type == "file"
-    if not is_file and not (text and text.strip()):
+    has_cipher = isinstance(ciphertext, str) and bool(ciphertext) and isinstance(iv, str) and bool(iv)
+    if encrypted and not has_cipher:
+        await sio.emit("conversation_error", {"error": "Ciphertext and IV are required for encrypted messages"}, to=sid)
+        return
+    text = "" if encrypted else (text or "")
+    if not is_file and not (encrypted and has_cipher) and not text.strip():
         return
 
     conversation = db.get(
@@ -177,10 +182,10 @@ async def _send_message(sid, data):
     if _is_blocked(user["id"], recipient_id):
         await sio.emit("conversation_error", {"error": "Message blocked"}, to=sid)
         return
-    if not is_file and len(text.strip()) > 5000:
+    if not is_file and not encrypted and len(text.strip()) > 5000:
         await sio.emit("conversation_error", {"error": "Message too long"}, to=sid)
         return
-    if not is_file and has_offplatform_contact(text.strip()):
+    if not is_file and not encrypted and has_offplatform_contact(text.strip()):
         await sio.emit("conversation_error", {"error": OFF_PLATFORM_MESSAGE}, to=sid)
         return
     if attachments and len(attachments) > 6:
@@ -197,7 +202,7 @@ async def _send_message(sid, data):
             message_id,
             conversation_id,
             user["id"],
-            "" if is_file else text.strip(),
+            "" if (is_file or encrypted) else text.strip(),
             1 if encrypted else 0,
             ciphertext or None,
             iv or None,

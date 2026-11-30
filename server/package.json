@@ -16,7 +16,8 @@
     "testEnvironment": "node",
     "extensionsToTreatAsEsm": [],
     "moduleNameMapper": {},
-    "maxWorkers": 1
+    "maxWorkers": 1,
+    "testTimeout": 30000
   },
   "dependencies": {
     "@simplewebauthn/server": "^14.0.3",

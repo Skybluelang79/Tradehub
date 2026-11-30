@@ -186,7 +186,7 @@ export const api = {
     send: (convId, text, options = {}) => request(`/chat/${convId}/messages`, {
       method: 'POST',
       body: JSON.stringify({
-        text,
+        text: options.encrypted ? '' : text,
         type: options.type || 'text',
         encrypted: !!options.encrypted,
         ciphertext: options.ciphertext || null,
