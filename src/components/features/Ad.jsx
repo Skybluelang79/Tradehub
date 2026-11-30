@@ -105,14 +105,10 @@ const banners = [
     category: 'fashion',
   },
   {
-    images: [
-      'https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=800',
-      'https://images.unsplash.com/photo-1546868871-af0de0ae72e6?w=800',
-      'https://images.unsplash.com/photo-1585386959984-a4155224a1ad?w=800',
-    ],
-    title: 'Gold Picks',
-    desc: 'Curated luxury items starting at ₦49,000',
-    cta: 'Browse',
+    images: ['/images/coca-cola-banner.jpg'],
+    title: 'Coca-Cola',
+    desc: 'Open Happiness. Taste the Magic.',
+    cta: 'Explore',
     category: '',
   },
 ];
