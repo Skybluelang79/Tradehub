@@ -57,7 +57,9 @@ AUTO_DESCRIPTIONS = {
 CONDITION_LABELS = {"new": "new", "like_new": "like new", "good": "good", "fair": "fair"}
 
 
-AI_PROVIDERS = ["openai", "openai-compatible", "anthropic", "google"]
+AI_PROVIDERS = ["openai", "openai-compatible", "anthropic", "google", "huggingface"]
+
+HUGGINGFACE_BASE_URL = "https://router.huggingface.co/v1"
 
 AI_PROMPT_DEFAULTS = {
     "listing": (
@@ -85,6 +87,7 @@ DEFAULT_MODELS = {
     "openai-compatible": "gpt-4o-mini",
     "anthropic": "claude-3-5-haiku-latest",
     "google": "gemini-1.5-flash",
+    "huggingface": "meta-llama/Llama-3.1-8B-Instruct",
 }
 
 
@@ -106,6 +109,9 @@ def _normalize_provider(value):
         "gemini": "google",
         "google-gemini": "google",
         "claude": "anthropic",
+        "hf": "huggingface",
+        "hugging-face": "huggingface",
+        "huggingface-hub": "huggingface",
     }
     provider = aliases.get(raw, raw)
     return provider if provider in AI_PROVIDERS else "openai"
@@ -117,6 +123,7 @@ def _env_api_key(provider):
         "openai-compatible": os.environ.get("AI_API_KEY"),
         "anthropic": os.environ.get("ANTHROPIC_API_KEY"),
         "google": os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"),
+        "huggingface": os.environ.get("HUGGINGFACE_API_KEY") or os.environ.get("HF_TOKEN"),
     }
     return str(by_provider.get(provider) or os.environ.get("AI_API_KEY") or "").strip()
 
@@ -127,6 +134,7 @@ def _env_base_url(provider):
         "openai-compatible": os.environ.get("AI_BASE_URL"),
         "anthropic": os.environ.get("ANTHROPIC_BASE_URL"),
         "google": os.environ.get("GOOGLE_BASE_URL"),
+        "huggingface": os.environ.get("HUGGINGFACE_BASE_URL"),
     }
     return str(by_provider.get(provider) or os.environ.get("AI_BASE_URL") or "").strip()
 
@@ -175,8 +183,9 @@ def _parse_json_content(content):
             return None
 
 
-async def _call_openai_compatible(client, config, messages, json, max_tokens, temperature):
-    base = _trim_base_url(config["baseUrl"], "https://api.openai.com/v1")
+async def _call_openai_compatible(client, config, messages, json, max_tokens, temperature,
+                                  default_base="https://api.openai.com/v1", json_mode=True):
+    base = _trim_base_url(config["baseUrl"], default_base)
     endpoint = base if re.search(r"/chat/completions$", base, re.I) else f"{base}/chat/completions"
     body = {
         "model": config["model"],
@@ -184,7 +193,7 @@ async def _call_openai_compatible(client, config, messages, json, max_tokens, te
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    if json:
+    if json and json_mode:
         body["response_format"] = {"type": "json_object"}
     res = await client.post(
         endpoint,
@@ -317,6 +326,13 @@ async def llm(messages, json=False, maxTokens=500, temperature=0.6):
                 content = await _call_anthropic(client, config, messages, maxTokens, temperature)
             elif config["provider"] == "google":
                 content = await _call_google(client, config, messages, json, maxTokens, temperature)
+            elif config["provider"] == "huggingface":
+                # Hugging Face's Inference Providers router is OpenAI-compatible
+                # but does not accept OpenAI's response_format=json_object.
+                content = await _call_openai_compatible(
+                    client, config, messages, json, maxTokens, temperature,
+                    default_base=HUGGINGFACE_BASE_URL, json_mode=False,
+                )
             else:
                 content = await _call_openai_compatible(client, config, messages, json, maxTokens, temperature)
         if not isinstance(content, str) or not content.strip():

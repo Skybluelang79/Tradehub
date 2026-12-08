@@ -55,6 +55,7 @@ const AI_DEFAULT_MODELS = {
   'openai-compatible': 'gpt-4o-mini',
   anthropic: 'claude-3-5-haiku-latest',
   google: 'gemini-1.5-flash',
+  huggingface: 'meta-llama/Llama-3.1-8B-Instruct',
 };
 
 const BACKEND_KEYS = {
@@ -501,6 +502,7 @@ const AdminSettings = () => {
                     <option value="openai-compatible">OpenAI-compatible (OpenRouter, Groq, local)</option>
                     <option value="anthropic">Anthropic</option>
                     <option value="google">Google Gemini</option>
+                    <option value="huggingface">Hugging Face (Inference Providers)</option>
                   </select>
                 </div>
                 <div className="setting-item">

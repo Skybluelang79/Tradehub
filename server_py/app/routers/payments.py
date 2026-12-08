@@ -455,6 +455,8 @@ def build_checkout(body, user_id):
     variant = get_variant_option(item["id"], body.get("variantOptionId"))
     quantity = max(1, int(body.get("quantity") or 1))
     check_variant_stock(variant, quantity)
+    if variant is None and item.get("quantity") is not None and item["quantity"] > 0 and quantity > item["quantity"]:
+        raise HTTPException(status_code=400, detail={"error": f"Only {item['quantity']} available"})
     fulfillment_method, fulfillment_error = commerce.validate_fulfillment(
         [item], body.get("fulfillmentMethod")
     )
@@ -491,7 +493,7 @@ def build_checkout(body, user_id):
     credit_cents = 0
     gift_card = None
     if wants_credit:
-        calc = calculate_credit(user_id, gift_card_code, merchandise_cents)
+        calc = calculate_credit(user_id, gift_card_code, total_cents)
         credit_cents = calc["credit_cents"]
         gift_card = calc["gift_card"]
 
@@ -1115,21 +1117,28 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
         tax_cents, tax_breakdown, tax_config = commerce.calculate_tax(merchandise_cents)
         total_cents = merchandise_cents + shipping_cents + tax_cents
 
-        calc = calculate_credit(user["id"], gift_card_code, merchandise_cents)
+        calc = calculate_credit(user["id"], gift_card_code, total_cents)
         credit_cents = calc["credit_cents"]
         gift_card = calc["gift_card"]
+        charge_cents = total_cents - credit_cents
         remaining_credit = credit_cents
         for l in allocated:
             use = min(remaining_credit, l["line_net_cents"])
             l["line_credit_cents"] = use
             remaining_credit -= use
+        if shipping_cents > 0 or tax_cents > 0:
+            remaining_credit = max(0, credit_cents - merchandise_cents)
+            for group in shipping_breakdown + tax_breakdown:
+                amount = int(group.get("amountCents") or 0)
+                remaining_credit -= min(remaining_credit, amount)
+            if remaining_credit > 0 and allocated:
+                allocated[-1]["line_credit_cents"] += remaining_credit
         if method in ("credit", "gift_card") and credit_cents < total_cents:
             raise HTTPException(
                 status_code=402,
                 detail={"error": "Insufficient store credit",
                         "creditCents": credit_cents, "amountCents": total_cents},
             )
-        charge_cents = total_cents - credit_cents
 
         txn_ids = [str(uuid.uuid4()) for _ in allocated]
         paystack_ref = str(uuid.uuid4()) if charge_cents > 0 else None
@@ -1472,6 +1481,35 @@ def finalize_completed(txn):
     return True
 
 
+def refund_gateway_cents(txn):
+    """Cash amount (excluding store credit) to return through Paystack for this line.
+
+    The order's shipping + tax are added once, when the last line of a multi-item
+    order is refunded, so a full refund returns exactly what was charged.
+    """
+    line_cash = max(0, round(txn["amount"] * 100) - (txn.get("credit_cents") or 0))
+    order_id = txn.get("order_id")
+    if not order_id:
+        return line_cash
+    order = db.get("SELECT * FROM orders WHERE id = ?", (order_id,))
+    if not order:
+        return line_cash
+    siblings = db.all(
+        "SELECT id, amount, credit_cents, status FROM transactions WHERE order_id = ?",
+        (order_id,),
+    )
+    remaining_cash = sum(
+        max(0, round(s["amount"] * 100) - (s.get("credit_cents") or 0))
+        for s in siblings
+        if s["id"] != txn["id"] and s["status"] != "refunded"
+    )
+    if remaining_cash > 0:
+        return line_cash
+    line_total_cents = sum(round(s["amount"] * 100) for s in siblings)
+    extras = max(0, int(order["total_cents"] or 0) - line_total_cents)
+    return line_cash + extras
+
+
 def refund_txn(txn, opts=None):
     opts = opts or {}
     if not txn or txn["status"] == "refunded":
@@ -1480,10 +1518,12 @@ def refund_txn(txn, opts=None):
     credit_cents = txn.get("credit_cents") or 0
     was_completed = txn["status"] == "completed"
     currency = txn.get("currency") or DEFAULT_CURRENCY
+    gateway_cents = 0
 
     if not opts.get("skip_gateway") and txn.get("paystack_reference") \
             and not str(txn["paystack_reference"]).startswith("demo_") and is_paystack_configured():
-        amount_minor = to_minor_units(max(0, round(txn["amount"] * 100) - credit_cents) / 100, currency)
+        gateway_cents = refund_gateway_cents(txn)
+        amount_minor = to_minor_units(gateway_cents / 100, currency)
         if amount_minor > 0:
             try:
                 paystack.refund(
@@ -1499,7 +1539,8 @@ def refund_txn(txn, opts=None):
     if credit_cents > 0:
         restore_credit(txn["buyer_id"], credit_cents)
     elif txn["method"] in ("credit", "gift_card"):
-        restore_credit(txn["buyer_id"], round(txn["amount"] * 100))
+        credit_cents = round(txn["amount"] * 100)
+        restore_credit(txn["buyer_id"], credit_cents)
 
     if was_completed:
         w = db.get("SELECT * FROM wallets WHERE user_id = ?", (txn["seller_id"],))
@@ -1516,7 +1557,10 @@ def refund_txn(txn, opts=None):
         if txn.get("promo_code"):
             release_promo(txn["promo_code"])
 
-    db.run("UPDATE transactions SET status = 'refunded', completed_at = NULL WHERE id = ?", (txn["id"],))
+    db.run(
+        "UPDATE transactions SET status = 'refunded', completed_at = NULL, refunded_cents = ? WHERE id = ?",
+        (credit_cents + gateway_cents, txn["id"]),
+    )
     db.run("UPDATE items SET status = 'active' WHERE id = ?", (txn["item_id"],))
     log_payment_event(
         txn["id"], txn["buyer_id"], "refund_completed", "Transaction refunded", "info",
