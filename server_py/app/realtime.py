@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 from datetime import datetime
 
@@ -15,12 +16,14 @@ from .routers.chat import (
     _is_blocked,
 )
 
+logger = logging.getLogger("tradehub")
+
 online_users = {}
 active_calls = {}
 
 sio = socketio.AsyncServer(
     async_mode="asgi",
-    cors_allowed_origins=config.allowed_origins() or "*",
+    cors_allowed_origins=config.allowed_origins(),
 )
 
 
@@ -92,6 +95,12 @@ def _insert_system_call_message(conversation, caller_id, text):
 
 
 async def connect(sid, environ, auth):
+    origin = (environ or {}).get("HTTP_ORIGIN") or (environ or {}).get("http_origin")
+    allowed = config.allowed_origins()
+    if allowed and origin and origin not in allowed:
+        logger.warning("Rejected socket connection from disallowed origin: %s", origin)
+        raise socketio.exceptions.ConnectionRefusedError("Origin not allowed")
+
     token = (auth or {}).get("token")
     if not token:
         raise socketio.exceptions.ConnectionRefusedError("Authentication required")
