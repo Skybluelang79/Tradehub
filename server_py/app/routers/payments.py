@@ -91,13 +91,18 @@ def get_fee_rate_for_seller(seller_id):
 
 def reserve_item(item_id, variant_option_id=None, quantity=1):
     if not item_id:
-        return
-    db.run("UPDATE items SET status = 'sold' WHERE id = ? AND status = 'active'", (item_id,))
+        return False
+    claimed = db.run(
+        "UPDATE items SET status = 'sold' WHERE id = ? AND status = 'active'", (item_id,)
+    )
+    if not claimed.get("changes"):
+        return False
     if variant_option_id:
         db.run(
             "UPDATE item_variant_options SET stock = MAX(0, stock - ?) WHERE id = ? AND item_id = ?",
             (max(1, int(quantity or 1)), variant_option_id, item_id),
         )
+    return True
 
 
 def restore_variant_stock(item_id, variant_option_id=None, quantity=1):
@@ -1389,12 +1394,20 @@ def verify_payment(reference: str, user: dict = Depends(require_user)):
                 detail={"error": "Verified payment amount or currency does not match the transaction"},
             )
 
-        for txn in active:
-            db.run("UPDATE transactions SET status = 'pending' WHERE id = ?", (txn["id"],))
-            reserve_item(txn["item_id"])
+        won, lost = settle_awaiting_transactions(active)
+        for txn in won:
             notify(txn["buyer_id"], "payment", "Payment Received",
                    f"Payment of {txn['amount']} {txn['currency']} for \"{txn['item_title']}\" is held in escrow.")
-        orders_service.mark_order_paid(reference=reference)
+        for txn in lost:
+            refund_oversold(txn)
+        if won:
+            orders_service.mark_order_paid(reference=reference)
+        else:
+            return {
+                "status": "refunded", "success": True, "refunded": True,
+                "transactionId": active[0]["id"],
+                "transactionIds": [t["id"] for t in active],
+            }
 
         auth = verified.get("authorization") or {}
         if auth.get("authorization_code") and auth.get("reusable"):
@@ -1573,13 +1586,51 @@ def refund_txn(txn, opts=None):
         "UPDATE transactions SET status = 'refunded', completed_at = NULL, refunded_cents = ? WHERE id = ?",
         (credit_cents + gateway_cents, txn["id"]),
     )
-    db.run("UPDATE items SET status = 'active' WHERE id = ?", (txn["item_id"],))
+    if not opts.get("keep_item_sold"):
+        db.run("UPDATE items SET status = 'active' WHERE id = ?", (txn["item_id"],))
     log_payment_event(
         txn["id"], txn["buyer_id"], "refund_completed", "Transaction refunded", "info",
         {"reason": opts.get("reason") or opts.get("resolution") or ""},
     )
     if txn.get("order_id"):
         orders_service.sync_order_payment_state(txn["order_id"])
+    return True
+
+
+def settle_awaiting_transactions(txns):
+    """Move awaiting_payment transactions to pending while atomically claiming
+    each listing. When two buyers pay for the same item, only the first claim
+    wins; the rest are returned as losers to be refunded instead of being
+    marked pending, which would let the seller be paid twice."""
+    won, lost = [], []
+    for txn in txns:
+        claim = db.run(
+            "UPDATE transactions SET status = 'pending' WHERE id = ? AND status = 'awaiting_payment'",
+            (txn["id"],),
+        )
+        if not claim.get("changes"):
+            continue
+        if reserve_item(txn["item_id"], txn.get("variant_option_id"), txn.get("quantity") or 1):
+            won.append(txn)
+        else:
+            db.run("UPDATE transactions SET status = 'awaiting_payment' WHERE id = ?", (txn["id"],))
+            lost.append(txn)
+    return won, lost
+
+
+def refund_oversold(txn):
+    try:
+        refund_txn(txn, {"keep_item_sold": True, "reason": "Item was sold to another buyer"})
+    except Exception as err:
+        logger.error("Oversold refund failed for %s: %s", txn["id"], err)
+        log_payment_event(txn["id"], txn["buyer_id"], "oversold_refund_failed", str(err), "error")
+        return False
+    notify(
+        txn["buyer_id"],
+        "payment",
+        "Payment Refunded",
+        f"\"{txn['item_title']}\" was sold to another buyer, so your payment has been refunded.",
+    )
     return True
 
 
@@ -1663,8 +1714,16 @@ def admin_fund_confirmed(txn_id: str, user: dict = Depends(require_admin)):
         raise HTTPException(status_code=404, detail={"error": "Transaction not found"})
     if txn["status"] != "awaiting_payment":
         raise HTTPException(status_code=400, detail={"error": "Transaction is not awaiting payment"})
-    db.run("UPDATE transactions SET status = 'pending' WHERE id = ?", (txn["id"],))
-    reserve_item(txn["item_id"])
+    claim = db.run(
+        "UPDATE transactions SET status = 'pending' WHERE id = ? AND status = 'awaiting_payment'",
+        (txn["id"],),
+    )
+    if not claim.get("changes"):
+        raise HTTPException(status_code=400, detail={"error": "Transaction is not awaiting payment"})
+    if not reserve_item(txn["item_id"], txn.get("variant_option_id"), txn.get("quantity") or 1):
+        db.run("UPDATE transactions SET status = 'awaiting_payment' WHERE id = ?", (txn["id"],))
+        refund_oversold(txn)
+        raise HTTPException(status_code=409, detail={"error": "Item was already sold; the payment has been refunded"})
     orders_service.mark_order_paid(
         order_id=txn.get("order_id"), reference=txn.get("paystack_reference")
     )

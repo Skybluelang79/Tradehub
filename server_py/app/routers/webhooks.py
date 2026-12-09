@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from .. import config, db, orders_service
 from ..notifications import notify
 from ..paystack import verify_paystack_webhook
-from .payments import refund_txn, reserve_item
+from .payments import refund_txn, refund_oversold, settle_awaiting_transactions
 from .subscriptions import activate_plan, plan_id_for_code
 
 logger = logging.getLogger("tradehub")
@@ -40,16 +40,18 @@ def _handle_paystack_event(event_type, data):
             "SELECT * FROM transactions WHERE paystack_reference = ? AND status = 'awaiting_payment'",
             (reference,),
         )
-        for txn in txns:
-            db.run("UPDATE transactions SET status = 'pending' WHERE id = ?", (txn["id"],))
-            reserve_item(txn["item_id"])
+        won, lost = settle_awaiting_transactions(txns)
+        for txn in won:
             notify(
                 txn["buyer_id"],
                 "payment",
                 "Payment Received",
                 f'Payment for "{txn["item_title"]}" was received and is held in escrow.',
             )
-        orders_service.mark_order_paid(reference=reference)
+        for txn in lost:
+            refund_oversold(txn)
+        if won:
+            orders_service.mark_order_paid(reference=reference)
 
         # Pending plan upgrade activated by reference. This covers callbacks
         # that omit metadata but persisted pending_plan + paystack_reference.

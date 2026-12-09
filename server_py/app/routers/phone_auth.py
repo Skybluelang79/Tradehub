@@ -39,9 +39,9 @@ def _expiry():
 
 
 def _generate_code():
-    import random
+    import secrets
 
-    return f"{random.randint(0, 999999):06d}"
+    return f"{secrets.randbelow(1000000):06d}"
 
 
 def _issue_code(phone, purpose):
@@ -73,9 +73,11 @@ def _consume_code(phone, code, purpose):
         return None
     import datetime
 
+    utc_now_naive = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     expires_at = row["expires_at"]
     if isinstance(expires_at, datetime.datetime):
-        pass
+        if expires_at.tzinfo is not None:
+            expires_at = expires_at.astimezone(datetime.timezone.utc).replace(tzinfo=None)
     else:
         try:
             expires_at = datetime.datetime.strptime(str(expires_at), "%Y-%m-%d %H:%M:%S")
@@ -83,8 +85,8 @@ def _consume_code(phone, code, purpose):
             try:
                 expires_at = datetime.datetime.fromisoformat(str(expires_at).replace("Z", "+00:00").replace("+00:00", ""))
             except Exception:
-                expires_at = datetime.datetime.now() - timedelta(days=1)
-    if expires_at < datetime.datetime.now():
+                expires_at = utc_now_naive - timedelta(days=1)
+    if expires_at < utc_now_naive:
         db.run("UPDATE phone_otp_codes SET consumed = 1 WHERE id = ?", (row["id"],))
         return None
     if row["attempts"] and int(row["attempts"]) >= MAX_ATTEMPTS:

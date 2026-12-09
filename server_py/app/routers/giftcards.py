@@ -1,6 +1,6 @@
 import logging
-import random
 import re
+import secrets
 import uuid
 
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -78,7 +78,7 @@ def generate_gift_code(prefix="TRADE"):
     chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
     def block():
-        return "".join(random.choice(chars) for _ in range(4))
+        return "".join(secrets.choice(chars) for _ in range(4))
 
     return f"{prefix}-{block()}-{block()}-{block()}"
 
