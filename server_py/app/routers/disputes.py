@@ -40,6 +40,9 @@ def create_dispute(body: dict = Body(...), user: dict = Depends(require_user)):
     if txn["buyer_id"] != user["id"] and txn["seller_id"] != user["id"]:
         raise HTTPException(status_code=403, detail={"error": "Not your transaction"})
 
+    if txn["status"] not in ("pending", "completed"):
+        raise HTTPException(status_code=400, detail={"error": "This transaction can no longer be disputed"})
+
     existing = db.get(
         "SELECT id FROM disputes WHERE transaction_id = ? AND status = 'open'",
         (transaction_id,),
@@ -56,7 +59,6 @@ def create_dispute(body: dict = Body(...), user: dict = Depends(require_user)):
         "VALUES (?, ?, ?, ?, ?)",
         (dispute_id, transaction_id, user["id"], reason, description or ""),
     )
-    db.run("UPDATE transactions SET status = 'disputed' WHERE id = ?", (transaction_id,))
 
     dispute = db.get("SELECT * FROM disputes WHERE id = ?", (dispute_id,))
     return {"dispute": dispute}

@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from . import config, db
+from .currencies import DEFAULT_CURRENCY
 from .datetime_util import parse_iso, utc_now
 from .notifications import notify
 from .routers.payments import expire_awaiting_payment, finalize_completed
@@ -31,7 +32,8 @@ def _format_ng_amount(value):
 def run_escrow_auto_release():
     try:
         due = db.all(
-            "SELECT * FROM transactions WHERE status = 'pending' AND created_at <= datetime('now', ?)",
+            "SELECT * FROM transactions WHERE status = 'pending' AND created_at <= datetime('now', ?) "
+            "AND NOT EXISTS (SELECT 1 FROM disputes d WHERE d.transaction_id = transactions.id AND d.status = 'open')",
             (f"-{AUTO_RELEASE_DAYS} days",),
         )
 
@@ -54,7 +56,8 @@ def run_escrow_auto_release():
 def run_abandoned_payment_cleanup():
     try:
         abandoned = db.all(
-            "SELECT * FROM transactions WHERE status = 'awaiting_payment' AND created_at <= datetime('now', ?)",
+            "SELECT * FROM transactions WHERE status = 'awaiting_payment' AND method != 'auction' "
+            "AND created_at <= datetime('now', ?)",
             (f"-{ABANDON_HOURS} hours",),
         )
 
@@ -95,8 +98,8 @@ def run_auction_finalize():
                 image = image["url"] if image else ""
                 db.run(
                     """
-                    INSERT INTO transactions (id, item_id, item_title, item_image, amount, buyer_id, seller_id, method, provider_ref, status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'auction', ?, 'pending')
+                    INSERT INTO transactions (id, item_id, item_title, item_image, amount, currency, buyer_id, seller_id, method, provider_ref, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'auction', ?, 'awaiting_payment')
                     """,
                     (
                         str(uuid.uuid4()),
@@ -104,6 +107,7 @@ def run_auction_finalize():
                         item["title"],
                         image,
                         item["current_bid"],
+                        item.get("currency") or DEFAULT_CURRENCY,
                         item["current_bidder_id"],
                         item["seller_id"],
                         f"auction_{item['id']}",

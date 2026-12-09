@@ -56,6 +56,10 @@ AZURE_FACE_KEY = os.environ.get("AZURE_FACE_KEY", "")
 VERIFY_AUTO_APPROVE_MIN_CONFIDENCE = float(os.environ.get("VERIFY_AUTO_APPROVE_MIN_CONFIDENCE", "0.85"))
 
 IS_PRODUCTION = os.environ.get("NODE_ENV") == "production"
+# Dev-only conveniences (returning OTP / verification / reset tokens in API
+# responses) stay off unless explicitly opted in. Being "not production" is not
+# enough, so a misconfigured deployment cannot leak account-takeover tokens.
+ALLOW_DEV_TOKENS = os.environ.get("ALLOW_DEV_TOKENS", "false").lower() == "true"
 
 PAYSTACK_SECRET_KEY = os.environ.get("PAYSTACK_SECRET_KEY", "")
 if "placeholder" in PAYSTACK_SECRET_KEY:
@@ -70,9 +74,10 @@ PAYSTACK_BANK_COUNTRY = os.environ.get("PAYSTACK_BANK_COUNTRY", "nigeria")
 DEMO_MODE = os.environ.get("DEMO_MODE", "false").lower() == "true"
 
 APP_URL = os.environ.get("APP_URL", "http://localhost:5173")
-# _env raises in production when unset, so the deployment can never fall back
-# to the well-known "admin123" default and open the admin panel to anyone.
-ADMIN_PASSWORD = _env("ADMIN_PASSWORD", "admin123")
+# A published default (e.g. "admin123") is a public password: any deployment
+# that forgot to set it would expose the admin panel. Use a random dev-only
+# value instead and require an explicit secret in production.
+ADMIN_PASSWORD = _secret("ADMIN_PASSWORD")
 
 OTP_PEPPER = os.environ.get("OTP_PEPPER", "")
 SMS_API_KEY = os.environ.get("SMS_API_KEY", "")

@@ -22,7 +22,7 @@ def _iso(delta):
 
 
 def _dev_mode():
-    return config.IS_PRODUCTION is False and not config.EMAIL_CONFIGURED
+    return config.ALLOW_DEV_TOKENS and config.IS_PRODUCTION is False and not config.EMAIL_CONFIGURED
 
 
 @router.post("/signup", status_code=201)

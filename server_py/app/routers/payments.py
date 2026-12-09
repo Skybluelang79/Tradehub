@@ -597,7 +597,7 @@ def tokenize_card(user: dict = Depends(require_user)):
             email=usr["email"],
             reference=reference,
             channels=["card"],
-            metadata={"type": "card_save", "purpose": "saved_payment_method"},
+            metadata={"type": "card_save", "purpose": "saved_payment_method", "user_id": user["id"]},
         )
         return {
             "reference": reference,
@@ -624,12 +624,21 @@ def confirm_tokenized_card(reference: str, user: dict = Depends(require_user), b
     try:
         if not is_paystack_configured():
             raise HTTPException(status_code=503, detail={"error": "Paystack is not configured"})
+        if not reference.startswith("save_"):
+            raise HTTPException(status_code=400, detail={"error": "Invalid card verification reference"})
         verified = paystack.verify_transaction(reference)
+        metadata = verified.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        if metadata.get("type") != "card_save" or str(metadata.get("user_id")) != str(user["id"]):
+            raise HTTPException(status_code=403, detail={"error": "This card verification does not belong to your account"})
         if verified.get("status") != "success" or not (verified.get("authorization") or {}).get("authorization_code"):
             raise HTTPException(
                 status_code=400,
                 detail={"error": f"Card verification not successful ({verified.get('status') or 'unknown'})"},
             )
+        if int(verified.get("amount") or 0) != CARD_SAVE_AMOUNT_MINOR:
+            raise HTTPException(status_code=400, detail={"error": "Unexpected card verification amount"})
         method_id = save_authorization(user["id"], verified.get("authorization") or {})
         if not method_id:
             raise HTTPException(status_code=500, detail={"error": "Could not save card"})
@@ -1433,6 +1442,9 @@ def expire_awaiting_payment(txn):
 
 def finalize_completed(txn):
     if not txn or txn["status"] != "pending":
+        return False
+    if txn.get("method") == "auction":
+        logger.error("Refusing to release unpaid auction transaction %s", txn["id"])
         return False
     claimed = db.run(
         "UPDATE transactions SET status = 'completed', completed_at = datetime('now') "

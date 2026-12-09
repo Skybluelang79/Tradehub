@@ -20,7 +20,7 @@ router = APIRouter()
 CODE_TTL_MINUTES = 10
 MAX_ATTEMPTS = 5
 
-DEV_MODE = (not config.IS_PRODUCTION) and (not is_sms_configured())
+DEV_MODE = config.ALLOW_DEV_TOKENS and (not config.IS_PRODUCTION) and (not is_sms_configured())
 
 
 def _pepper():
