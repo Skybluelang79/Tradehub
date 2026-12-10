@@ -86,6 +86,7 @@ export function sendMessage(
     ciphertext: options.ciphertext || null,
     iv: options.iv || null,
     type: options.type || 'text',
+    channel: options.channel || 'main',
     attachments: options.attachments || [],
     replyTo: options.replyTo || null,
   });

@@ -218,6 +218,8 @@ def apply():
     ensure_column("messages", "delivered", "INTEGER DEFAULT 0")
     ensure_column("messages", "reply_to_id", "TEXT")
     ensure_column("messages", "deleted_for_sender", "INTEGER DEFAULT 0")
+    ensure_column("messages", "channel", "TEXT DEFAULT 'main'")
+    ensure_column("message_attachments", "encrypted", "INTEGER DEFAULT 0")
     ensure_column("conversations", "is_secure", "INTEGER DEFAULT 0")
     ensure_column("users", "phone_verified", "INTEGER DEFAULT 0")
 

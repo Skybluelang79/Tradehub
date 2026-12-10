@@ -71,7 +71,9 @@ function formatDayLabel(date) {
 }
 
 const MAX_ATTACHMENTS = 6;
-const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+// Leave room for the AES-GCM tag and prepended IV so the encrypted upload
+// still fits the server's 20MB attachment limit.
+const MAX_ATTACHMENT_BYTES = 19 * 1024 * 1024;
 const ALLOWED_EXT = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf', 'txt', 'doc', 'docx', 'xls', 'xlsx', 'zip', 'rar', '7z', 'mp3', 'm4a', 'wav', 'ogg', 'mp4', 'mov', 'webm'];
 
 function formatBytes(bytes) {
@@ -168,12 +170,48 @@ function AttachmentView({ att }) {
   );
 }
 
+function SecureAttachmentView({ att, conversationId, decryptFile }) {
+  const [resolvedUrl, setResolvedUrl] = useState(att.encrypted ? null : att.url);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    if (!att.encrypted) return undefined;
+    let cancelled = false;
+    let objectUrl = null;
+    decryptFile(conversationId, att.url)
+      .then((buffer) => {
+        objectUrl = URL.createObjectURL(new Blob([buffer], { type: att.mime || 'application/octet-stream' }));
+        if (cancelled) {
+          URL.revokeObjectURL(objectUrl);
+        } else {
+          setResolvedUrl(objectUrl);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setError('Could not decrypt attachment');
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [att.encrypted, att.url, att.mime, conversationId, decryptFile]);
+
+  if (error) {
+    return <div className="att-decrypt-state error">{error}</div>;
+  }
+  if (!resolvedUrl) {
+    return <div className="att-decrypt-state">Decrypting…</div>;
+  }
+  return <AttachmentView att={{ ...att, url: resolvedUrl }} />;
+}
+
 function mapServerMessage(m) {
   return {
     id: m.id,
     senderId: m.sender_id,
     text: m.text,
     type: m.type || 'text',
+    channel: m.channel || 'main',
     time: m.created_at || m.time,
     read: !!m.read,
     delivered: !!m.delivered,
@@ -205,6 +243,8 @@ export default function Chat() {
     ensureConversationEncryption,
     encrypt,
     decrypt,
+    encryptFile,
+    decryptFile,
     isConversationEncrypted,
     getFingerprint,
     trustKey,
@@ -225,6 +265,7 @@ export default function Chat() {
   const isTypingRef = useRef(false);
   const prevConvRef = useRef(null);
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [chatChannel, setChatChannel] = useState('main');
   const [callOpen, setCallOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -473,6 +514,12 @@ export default function Chat() {
     return () => { cancelled = true; };
   }, [selectedConversation, currentUserId, ensureConversationEncryption, isConversationEncrypted]);
 
+  // Return to the standard thread whenever a different conversation opens.
+  useEffect(() => {
+    setChatChannel('main');
+    setEmojiPickerOpen(false);
+  }, [selectedConversation]);
+
   useEffect(() => {
     if (!selectedConversation || !encReady) return;
     const pending = (messages[selectedConversation] || []).filter(
@@ -531,7 +578,9 @@ export default function Chat() {
       setSelectedConversation(null);
       return null;
     }
-    const convMessages = messages[selectedConversation] || [];
+    const convMessages = (messages[selectedConversation] || []).filter(
+      (m) => (m.channel || 'main') === chatChannel
+    );
     const otherUserId = conv.participants.find((p) => p !== currentUserId);
     const otherUser = getUser(otherUserId);
     const item = items.find((i) => i.id === conv.itemId);
@@ -543,8 +592,16 @@ export default function Chat() {
     const handleSend = async () => {
       const plaintext = inputText.trim();
       const hasText = plaintext.length > 0;
-      const hasFiles = pendingAttachments.length > 0;
+      const isSecureChannel = chatChannel === 'secure';
+      const hasFiles = isSecureChannel && pendingAttachments.length > 0;
       if ((!hasText && !hasFiles) || uploading) return;
+
+      // Main chat is text-only and always encrypted; the secure channel adds
+      // files and emoji. Never send before the E2E key is ready.
+      if (!isConversationEncrypted(selectedConversation)) {
+        addToast('Secure connection is still being established. Try again in a moment.', 'error');
+        return;
+      }
 
       // Saves the message server-side when there is no live socket, and drops
       // the optimistic copy again if the write fails so the bubble does not
@@ -564,7 +621,10 @@ export default function Chat() {
         setUploading(true);
         const batch = [...pendingAttachments];
         const results = await Promise.allSettled(
-          batch.map((a) => api.upload.chatAttachment(a.file))
+          batch.map(async (a) => {
+            const encryptedFile = await encryptFile(selectedConversation, a.file);
+            return api.upload.chatAttachment(encryptedFile);
+          })
         );
         const failed = [];
         results.forEach((r, i) => {
@@ -575,7 +635,8 @@ export default function Chat() {
               url: f.url,
               filename: f.filename || batch[i].name,
               mime: f.mime || batch[i].type,
-              size: Number(f.size) || batch[i].size,
+              size: batch[i].size,
+              encrypted: true,
             });
           } else {
             failed.push(batch[i].name);
@@ -583,15 +644,16 @@ export default function Chat() {
         });
         setUploading(false);
 
-        if (failed.length > 0) addToast(`Could not upload: ${failed.join(', ')}`, 'error');
+        if (failed.length > 0) addToast(`Could not encrypt/upload: ${failed.join(', ')}`, 'error');
         if (uploaded.length === 0) return;
       }
 
-      const type = hasText ? 'text' : 'file';
-      const sendOptions = { type, attachments: uploaded };
+      // File-only secure messages carry no text; anything else is encrypted text.
+      const type = uploaded.length > 0 && !hasText ? 'file' : 'text';
+      const sendOptions = { type, channel: chatChannel, attachments: uploaded };
 
       let encMeta = null;
-      if (isConversationEncrypted(selectedConversation) && hasText) {
+      if (hasText) {
         try {
           encMeta = await encrypt(selectedConversation, plaintext);
         } catch (err) {
@@ -609,32 +671,38 @@ export default function Chat() {
       const liveSocket = getSocket();
       const canUseSocket = !!liveSocket?.connected;
 
+      localMessageId = sendMessage(
+        selectedConversation,
+        hasText ? plaintext : '',
+        encMeta,
+        sendOptions
+      );
+
       if (encMeta) {
-        localMessageId = sendMessage(selectedConversation, plaintext, encMeta, sendOptions);
+        const payload = {
+          type,
+          channel: chatChannel,
+          encrypted: true,
+          ciphertext: encMeta.ciphertext,
+          iv: encMeta.iv,
+          attachments: uploaded,
+        };
         if (canUseSocket) {
-          socketSendMessage(selectedConversation, '', {
-            type,
-            encrypted: true,
-            ciphertext: encMeta.ciphertext,
-            iv: encMeta.iv,
-            attachments: uploaded,
-          });
+          socketSendMessage(selectedConversation, '', payload);
         } else {
-          await persistViaRest({
-            text: '',
-            type,
-            encrypted: true,
-            ciphertext: encMeta.ciphertext,
-            iv: encMeta.iv,
-            attachments: uploaded,
-          });
+          await persistViaRest({ text: '', ...payload });
         }
       } else {
-        localMessageId = sendMessage(selectedConversation, hasText ? plaintext : '', null, sendOptions);
+        const payload = {
+          type,
+          channel: chatChannel,
+          encrypted: false,
+          attachments: uploaded,
+        };
         if (canUseSocket) {
-          socketSendMessage(selectedConversation, hasText ? plaintext : '', sendOptions);
+          socketSendMessage(selectedConversation, '', payload);
         } else {
-          await persistViaRest({ text: hasText ? plaintext : '', ...sendOptions });
+          await persistViaRest({ text: '', ...payload });
         }
       }
 
@@ -694,6 +762,25 @@ export default function Chat() {
             addToast('Contact verified! Fingerprint marked as trusted.', 'success');
           }}
         />
+
+        <div className="chat-channel-tabs" role="tablist">
+          <button
+            role="tab"
+            aria-selected={chatChannel === 'main'}
+            className={`chat-channel-tab ${chatChannel === 'main' ? 'active' : ''}`}
+            onClick={() => { setChatChannel('main'); setEmojiPickerOpen(false); }}
+          >
+            Chat
+          </button>
+          <button
+            role="tab"
+            aria-selected={chatChannel === 'secure'}
+            className={`chat-channel-tab ${chatChannel === 'secure' ? 'active' : ''}`}
+            onClick={() => setChatChannel('secure')}
+          >
+            <ShieldIcon size={14} /> Secure
+          </button>
+        </div>
 
         {item && (
           <div className="payment-offer-card" onClick={() => setActiveTab('payments')}>
@@ -763,7 +850,12 @@ export default function Chat() {
                     {msg.attachments?.length > 0 && (
                       <div className="msg-attachments">
                         {msg.attachments.map((att, ai) => (
-                          <AttachmentView key={att.id || `${att.url}-${ai}`} att={att} />
+                          <SecureAttachmentView
+                            key={att.id || `${att.url}-${ai}`}
+                            att={att}
+                            conversationId={selectedConversation}
+                            decryptFile={decryptFile}
+                          />
                         ))}
                       </div>
                     )}
@@ -796,46 +888,56 @@ export default function Chat() {
         </div>
 
         <div className="message-input-bar">
+          {chatChannel === 'secure' && (
+            <div className="secure-channel-note">
+              <ShieldIcon size={13} />
+              Attachments and emoji here are end-to-end encrypted
+            </div>
+          )}
           <div className="input-bar-inner">
-            <button type="button" className="emoji-btn" onClick={() => setEmojiPickerOpen((o) => !o)} aria-label="Emoji" aria-expanded={emojiPickerOpen}>
-              <SmileIcon size={22} />
-            </button>
-            <button type="button" className="attach-btn" onClick={() => fileInputRef.current?.click()} aria-label="Attach file">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-              </svg>
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="file-input-hidden"
-              onChange={handleFilesPick}
-            />
-            {pendingAttachments.length > 0 && (
-              <div className="pending-attachments">
-                {pendingAttachments.map((f, i) => (
-                  <div className="pending-attachment" key={`${f.name}-${i}`}>
-                    {f.isImage ? <img src={f.preview} alt={f.name} /> : f.isAudio ? <AudioIcon size={20} /> : <FileIcon size={20} />}
-                    <span className="pending-attachment-name">{f.name}</span>
-                    <span className="pending-attachment-size">{formatBytes(f.size)}</span>
-                    <button type="button" className="pending-attachment-remove" onClick={() => removePendingAttachment(i)} aria-label="Remove">
-                      <XIcon size={16} />
-                    </button>
+            {chatChannel === 'secure' && (
+              <>
+                <button type="button" className="emoji-btn" onClick={() => setEmojiPickerOpen((o) => !o)} aria-label="Emoji" aria-expanded={emojiPickerOpen}>
+                  <SmileIcon size={22} />
+                </button>
+                <button type="button" className="attach-btn" onClick={() => fileInputRef.current?.click()} aria-label="Attach file">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                  </svg>
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="file-input-hidden"
+                  onChange={handleFilesPick}
+                />
+                {pendingAttachments.length > 0 && (
+                  <div className="pending-attachments">
+                    {pendingAttachments.map((f, i) => (
+                      <div className="pending-attachment" key={`${f.name}-${i}`}>
+                        {f.isImage ? <img src={f.preview} alt={f.name} /> : f.isAudio ? <AudioIcon size={20} /> : <FileIcon size={20} />}
+                        <span className="pending-attachment-name">{f.name}</span>
+                        <span className="pending-attachment-size">{formatBytes(f.size)}</span>
+                        <button type="button" className="pending-attachment-remove" onClick={() => removePendingAttachment(i)} aria-label="Remove">
+                          <XIcon size={16} />
+                        </button>
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
-            )}
-            {uploading && (
-              <div className="uploading-bar">
-                <span className="uploading-spinner" /> Uploading files…
-              </div>
+                )}
+                {uploading && (
+                  <div className="uploading-bar">
+                    <span className="uploading-spinner" /> Encrypting &amp; uploading…
+                  </div>
+                )}
+              </>
             )}
             <textarea
               ref={inputRef}
               rows={1}
               className="message-input"
-              placeholder="Type a message…"
+              placeholder={chatChannel === 'secure' ? 'Send a secure message…' : 'Type an encrypted message…'}
               value={inputText}
               onChange={(e) => {
                 setInputText(e.target.value);
@@ -852,12 +954,12 @@ export default function Chat() {
             <button
               className="send-btn"
               onClick={handleSend}
-              disabled={uploading || (!inputText.trim() && pendingAttachments.length === 0)}
+              disabled={uploading || (!inputText.trim() && !(chatChannel === 'secure' && pendingAttachments.length > 0))}
             >
               {uploading ? <span className="uploading-spinner light" /> : <SendIcon size={20} />}
             </button>
           </div>
-          {emojiPickerOpen && (
+          {chatChannel === 'secure' && emojiPickerOpen && (
             <div className="emoji-picker-wrap">
               <EmojiPicker onSelect={handleEmojiPick} onClose={() => setEmojiPickerOpen(false)} />
             </div>

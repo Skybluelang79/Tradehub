@@ -4,6 +4,8 @@ import {
   deriveSharedSecret,
   encryptMessage,
   decryptMessage,
+  encryptFileBytes,
+  decryptFileBytes,
   generateFingerprint,
 } from '../services/crypto';
 import { api } from '../services/client';
@@ -120,6 +122,29 @@ export function EncryptionProvider({ children }) {
     return decryptMessage(ciphertext, iv, key);
   }, [sharedKeys]);
 
+  // Encrypts a File object for upload. The returned File keeps the original
+  // name/type so the server can still classify it, but its bytes are ciphertext.
+  const encryptFile = useCallback(async (conversationId, file) => {
+    const key = sharedKeys[conversationId];
+    if (!key) throw new Error('Encryption not initialized for this conversation');
+    const buffer = await file.arrayBuffer();
+    const encryptedBytes = await encryptFileBytes(buffer, key);
+    return new File([encryptedBytes], file.name, {
+      type: file.type || 'application/octet-stream',
+      lastModified: Date.now(),
+    });
+  }, [sharedKeys]);
+
+  // Downloads an encrypted attachment and returns the decrypted ArrayBuffer.
+  const decryptFile = useCallback(async (conversationId, url) => {
+    const key = sharedKeys[conversationId];
+    if (!key) throw new Error('Encryption not initialized for this conversation');
+    const res = await fetch(url, { credentials: 'include' });
+    if (!res.ok) throw new Error('Could not download attachment');
+    const buffer = await res.arrayBuffer();
+    return decryptFileBytes(buffer, key);
+  }, [sharedKeys]);
+
   const isConversationEncrypted = useCallback((conversationId) => {
     return !!sharedKeys[conversationId];
   }, [sharedKeys]);
@@ -148,6 +173,8 @@ export function EncryptionProvider({ children }) {
     ensureConversationEncryption,
     encrypt,
     decrypt,
+    encryptFile,
+    decryptFile,
     isConversationEncrypted,
     isConversationPending,
     getFingerprint,

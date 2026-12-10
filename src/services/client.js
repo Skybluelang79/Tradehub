@@ -188,6 +188,7 @@ export const api = {
       body: JSON.stringify({
         text: options.encrypted ? '' : text,
         type: options.type || 'text',
+        channel: options.channel || 'main',
         encrypted: !!options.encrypted,
         ciphertext: options.ciphertext || null,
         iv: options.iv || null,

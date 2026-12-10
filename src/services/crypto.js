@@ -119,6 +119,36 @@ export async function decryptMessage(ciphertext, iv, key) {
   return decoder.decode(decrypted);
 }
 
+// Encrypt raw file bytes. The random IV is prepended to the ciphertext so the
+// server only ever stores opaque bytes and the recipient can recover the IV
+// from the downloaded buffer.
+export async function encryptFileBytes(arrayBuffer, key) {
+  const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
+  const encrypted = await crypto.subtle.encrypt(
+    { name: ALGORITHM, iv },
+    key,
+    arrayBuffer
+  );
+  const output = new Uint8Array(iv.byteLength + encrypted.byteLength);
+  output.set(iv, 0);
+  output.set(new Uint8Array(encrypted), iv.byteLength);
+  return output;
+}
+
+export async function decryptFileBytes(data, key) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (bytes.byteLength <= IV_LENGTH) {
+    throw new Error('Encrypted file is invalid');
+  }
+  const iv = bytes.slice(0, IV_LENGTH);
+  const ciphertext = bytes.slice(IV_LENGTH);
+  return crypto.subtle.decrypt(
+    { name: ALGORITHM, iv },
+    key,
+    ciphertext
+  );
+}
+
 export async function encryptWithPassphrase(plaintext, passphrase) {
   const encoder = new TextEncoder();
   const salt = crypto.getRandomValues(new Uint8Array(SALT_LENGTH));

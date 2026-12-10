@@ -812,6 +812,59 @@
   animation: spin 0.8s linear infinite;
 }
 
+.chat-channel-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 10px 16px 0;
+}
+
+.chat-channel-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  background: var(--surface-hover);
+  transition: background var(--transition-fast), color var(--transition-fast);
+}
+
+.chat-channel-tab:hover {
+  color: var(--text-primary);
+}
+
+.chat-channel-tab.active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.chat-channel-tab.active svg {
+  color: #fff;
+}
+
+.secure-channel-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #4ADE80;
+}
+
+.att-decrypt-state {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-hover);
+}
+
+.att-decrypt-state.error {
+  color: var(--danger, #ef4444);
+}
+
 .auth-gate {
   display: flex;
   flex-direction: column;

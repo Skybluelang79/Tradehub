@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS messages (
   encrypted INTEGER DEFAULT 0,
   ciphertext TEXT,
   iv TEXT,
+  channel TEXT DEFAULT 'main',
   read INTEGER DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now'))
 );
@@ -594,6 +595,7 @@ CREATE TABLE IF NOT EXISTS message_attachments (
   filename TEXT DEFAULT '',
   mime TEXT DEFAULT '',
   size INTEGER DEFAULT 0,
+  encrypted INTEGER DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now'))
 );
 
