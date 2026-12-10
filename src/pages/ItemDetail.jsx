@@ -440,11 +440,6 @@ export default function ItemDetail() {
   useEffect(() => {
     if (!selectedItem) return;
     incrementItemViews(selectedItem.id);
-    try {
-      const stored = JSON.parse(localStorage.getItem('tradehub_recently_viewed') || '[]');
-      const updated = [selectedItem.id, ...stored.filter(id => id !== selectedItem.id)].slice(0, 20);
-      localStorage.setItem('tradehub_recently_viewed', JSON.stringify(updated));
-    } catch { /* malformed storage is ignored */ }
   }, [selectedItem, incrementItemViews]);
 
   const handleShare = useCallback(() => {

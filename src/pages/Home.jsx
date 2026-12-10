@@ -42,13 +42,6 @@ export default function Home() {
   const { isAuthenticated } = useAuth();
   const { addToast } = useToast();
 
-  const trendingItems = useMemo(() => {
-    return [...items]
-      .filter(i => i.status === 'active')
-      .sort((a, b) => (b.views || 0) - (a.views || 0))
-      .slice(0, 8);
-  }, [items]);
-
   const sortedItems = useMemo(() => {
     const now = new Date();
     return [...filteredItems].sort((a, b) => {
@@ -60,15 +53,6 @@ export default function Home() {
       return 0;
     });
   }, [filteredItems]);
-
-  const recentlyViewed = useMemo(() => {
-    try {
-      const ids = JSON.parse(localStorage.getItem('tradehub_recently_viewed') || '[]');
-      return ids.map(id => items.find(i => i.id === id)).filter(Boolean).slice(0, 6);
-    } catch {
-      return [];
-    }
-  }, [items]);
 
   const handleRefresh = useCallback(async () => {
     setLoading(true);
@@ -499,70 +483,6 @@ export default function Home() {
           </span>
           <span className="gift-mall-banner-arrow">→</span>
         </button>
-        
-        {!filters.search && recentlyViewed.length > 0 && (
-          <div className="section-block">
-            <div className="section-header">
-              <h3 className="section-title">Recently Viewed</h3>
-            </div>
-            <div className="horizontal-scroll">
-              {recentlyViewed.map(item => {
-                const hasSale = item.salePrice && item.salePrice > 0 && item.salePrice < item.price;
-                return (
-                  <div key={item.id} className="mini-item-card" onClick={() => setSelectedItem(item)}>
-                    <div className="mini-item-image">
-                      <img src={item.images?.[0]} alt={item.title} />
-                    </div>
-                    <div className="mini-item-info">
-                      <span className="mini-item-title">{item.title}</span>
-                      {hasSale ? (
-                        <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
-                          <span className="mini-item-price mini-item-price--sale">{formatPrice(item.salePrice, item.currency)}</span>
-                          <span className="mini-item-price-original">{formatPrice(item.price, item.currency)}</span>
-                        </div>
-                      ) : (
-                        <span className="mini-item-price">{formatPrice(item.price, item.currency)}</span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-        
-        {!filters.search && trendingItems.length > 0 && (
-          <div className="section-block">
-            <div className="section-header">
-              <h3 className="section-title">Trending Now</h3>
-              <span className="section-subtitle">Most viewed items</span>
-            </div>
-            <div className="horizontal-scroll">
-              {trendingItems.map(item => {
-                const hasSale = item.salePrice && item.salePrice > 0 && item.salePrice < item.price;
-                return (
-                  <div key={item.id} className="mini-item-card" onClick={() => setSelectedItem(item)}>
-                    <div className="mini-item-image">
-                      <img src={item.images?.[0]} alt={item.title} />
-                      <span className="mini-item-views">{item.views} views</span>
-                    </div>
-                    <div className="mini-item-info">
-                      <span className="mini-item-title">{item.title}</span>
-                      {hasSale ? (
-                        <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
-                          <span className="mini-item-price mini-item-price--sale">{formatPrice(item.salePrice, item.currency)}</span>
-                          <span className="mini-item-price-original">{formatPrice(item.price, item.currency)}</span>
-                        </div>
-                      ) : (
-                        <span className="mini-item-price">{formatPrice(item.price, item.currency)}</span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
         
         {!filters.search && aiPicks.length > 0 && (
           <div className="section-block">
