@@ -54,7 +54,7 @@
 
 .button--success {
   background: var(--success);
-  color: var(--primary);
+  color: #06231A;
 }
 
 .button--lg {

@@ -719,8 +719,8 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  background: linear-gradient(135deg, var(--secondary), var(--primary));
-  color: white;
+  background: linear-gradient(135deg, #0B7A55, #0F8A63 60%, #0A5C42);
+  color: #fff;
   text-align: center;
   padding: 10px;
 }

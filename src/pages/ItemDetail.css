@@ -842,7 +842,7 @@
 }
 
 .checkout-method-icon.wallet {
-  background: linear-gradient(135deg, var(--primary), var(--secondary));
+  background: linear-gradient(135deg, #0B7A55, #0F8A63);
 }
 
 .checkout-method-icon.bank {

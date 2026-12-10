@@ -63,7 +63,7 @@
 }
 
 .referrals-copy-btn {
-  background: var(--primary, #6c63ff);
+  background: var(--accent);
   color: #fff;
   border: none;
   border-radius: 8px;
