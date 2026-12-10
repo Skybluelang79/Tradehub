@@ -138,6 +138,7 @@ def apply():
     ensure_column("order_items", "item_image", "TEXT DEFAULT ''")
     ensure_column("shipments", "updated_at", "TEXT DEFAULT (datetime('now'))")
     ensure_column("users", "status", "TEXT DEFAULT 'active'")
+    ensure_column("users", "token_version", "INTEGER DEFAULT 0")
     ensure_column("users", "username", "TEXT DEFAULT ''")
     ensure_column("users", "banned_reason", "TEXT DEFAULT ''")
     ensure_column("transactions", "promo_code", "TEXT DEFAULT ''")

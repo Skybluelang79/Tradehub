@@ -108,6 +108,11 @@ def social_login(body: dict = Body(...)):
     profile = _provider_profile(provider, token)
     if not profile["email"]:
         raise HTTPException(status_code=401, detail={"error": "Email is required from social provider"})
+    if not profile.get("verified"):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Your email is not verified with the social provider"},
+        )
 
     user = db.get("SELECT * FROM users WHERE email = ?", (profile["email"],))
     if not user:

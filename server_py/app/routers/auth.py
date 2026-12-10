@@ -123,18 +123,22 @@ def refresh(body: dict = Body(...)):
     if not refresh_token:
         raise HTTPException(status_code=400, detail={"error": "Refresh token required"})
 
-    stored = db.get(
-        'SELECT * FROM refresh_tokens WHERE token = ? AND revoked = 0 AND expires_at > datetime("now")',
-        (refresh_token,),
-    )
-    if not stored:
-        raise HTTPException(status_code=401, detail={"error": "Invalid or expired refresh token"})
-
-    db.run("UPDATE refresh_tokens SET revoked = 1 WHERE id = ?", (stored["id"],))
-    return {
-        "token": security.generate_token(stored["user_id"]),
-        "refreshToken": security.generate_refresh_token(stored["user_id"]),
-    }
+    with db.transaction():
+        stored = db.get(
+            'SELECT * FROM refresh_tokens WHERE token = ? AND revoked = 0 AND expires_at > datetime("now")',
+            (refresh_token,),
+        )
+        if not stored:
+            raise HTTPException(status_code=401, detail={"error": "Invalid or expired refresh token"})
+        claim = db.run(
+            "UPDATE refresh_tokens SET revoked = 1 WHERE id = ? AND revoked = 0",
+            (stored["id"],),
+        )
+        if not claim.get("changes"):
+            raise HTTPException(status_code=401, detail={"error": "Invalid or expired refresh token"})
+        access_token = security.generate_token(stored["user_id"])
+        new_refresh = security.generate_refresh_token(stored["user_id"])
+    return {"token": access_token, "refreshToken": new_refresh}
 
 
 @router.post("/logout")
@@ -231,8 +235,11 @@ def change_password(user: dict = Depends(require_user), body: dict = Body(...)):
     if not security.verify_password(current, stored["password"]):
         raise HTTPException(status_code=401, detail={"error": "Current password is incorrect"})
 
-    db.run("UPDATE users SET password = ?, updated_at = datetime('now') WHERE id = ?", (security.hash_password(new_password), user["id"]))
-    return {"message": "Password updated"}
+    db.run("UPDATE users SET password = ?, token_version = COALESCE(token_version, 0) + 1, updated_at = datetime('now') WHERE id = ?", (security.hash_password(new_password), user["id"]))
+    db.run("UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?", (user["id"],))
+    token = security.generate_token(user["id"])
+    refresh_token = security.generate_refresh_token(user["id"])
+    return {"message": "Password updated", "token": token, "refreshToken": refresh_token}
 
 
 @router.post("/forgot-password")
@@ -278,8 +285,11 @@ def reset_password(body: dict = Body(...)):
     if not reset:
         raise HTTPException(status_code=400, detail={"error": "Invalid or expired reset token"})
 
-    db.run('UPDATE users SET password = ?, updated_at = datetime("now") WHERE email = ?', (security.hash_password(new_password), reset["email"]))
+    db.run('UPDATE users SET password = ?, token_version = COALESCE(token_version, 0) + 1, updated_at = datetime("now") WHERE email = ?', (security.hash_password(new_password), reset["email"]))
     db.run("UPDATE password_resets SET used = 1 WHERE id = ?", (reset["id"],))
+    target = db.get("SELECT id FROM users WHERE email = ?", (reset["email"],))
+    if target:
+        db.run("UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?", (target["id"],))
     return {"message": "Password reset successfully"}
 
 

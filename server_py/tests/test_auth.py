@@ -106,11 +106,19 @@ def test_change_password_and_verify_email():
         headers={"Authorization": f"Bearer {token}"},
     )
     assert changed.status_code == 200
+    new_token = changed.json()["token"]
+
+    revoked_old = client.put(
+        "/api/auth/change-password",
+        json={"currentPassword": PASSWORD, "newPassword": "newpass456"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert revoked_old.status_code == 403
 
     bad_old = client.put(
         "/api/auth/change-password",
         json={"currentPassword": "nope", "newPassword": "newpass456"},
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"Authorization": f"Bearer {new_token}"},
     )
     assert bad_old.status_code == 401
 

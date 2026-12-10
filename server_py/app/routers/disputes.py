@@ -118,23 +118,46 @@ def resolve_dispute(
     if action not in ("refund_buyer", "release_seller"):
         raise HTTPException(status_code=400, detail={"error": "Invalid resolution action"})
 
-    dispute = db.get("SELECT * FROM disputes WHERE id = ?", (dispute_id,))
-    if not dispute:
-        raise HTTPException(status_code=404, detail={"error": "Dispute not found"})
+    with db.transaction():
+        dispute = db.get("SELECT * FROM disputes WHERE id = ?", (dispute_id,))
+        if not dispute:
+            raise HTTPException(status_code=404, detail={"error": "Dispute not found"})
 
-    if dispute["status"] != "open":
-        raise HTTPException(status_code=400, detail={"error": "Dispute is already resolved"})
+        claim = db.run(
+            "UPDATE disputes SET status = 'resolved', resolution = ?, resolved_by = ?, "
+            "resolved_at = datetime('now') WHERE id = ? AND status = 'open'",
+            (resolution or "", user["id"], dispute_id),
+        )
+        if not claim.get("changes"):
+            raise HTTPException(status_code=400, detail={"error": "Dispute is already resolved"})
 
-    txn = db.get("SELECT * FROM transactions WHERE id = ?", (dispute["transaction_id"],))
-    if not txn:
-        raise HTTPException(status_code=404, detail={"error": "Transaction not found"})
+        txn = db.get("SELECT * FROM transactions WHERE id = ?", (dispute["transaction_id"],))
+        if not txn:
+            raise HTTPException(status_code=404, detail={"error": "Transaction not found"})
 
-    amount_cents = round(convert(txn["amount"], txn.get("currency") or DEFAULT_CURRENCY, "NGN") * 100)
-    fee_cents = round(amount_cents * get_fee_rate_for_seller(txn["seller_id"]))
-    net_cents = amount_cents - fee_cents
+        amount_cents = round(convert(txn["amount"], txn.get("currency") or DEFAULT_CURRENCY, "NGN") * 100)
+        fee_cents = round(amount_cents * get_fee_rate_for_seller(txn["seller_id"]))
+        net_cents = amount_cents - fee_cents
+
+        if action == "refund_buyer":
+            refund_txn(txn)
+        elif action == "release_seller":
+            if txn["status"] != "completed":
+                get_wallet(txn["seller_id"])
+                db.run(
+                    "UPDATE wallets SET available_cents = available_cents + ?, "
+                    "lifetime_cents = lifetime_cents + ?, updated_at = datetime('now') "
+                    "WHERE user_id = ?",
+                    (net_cents, net_cents, txn["seller_id"]),
+                )
+                db.run(
+                    "UPDATE transactions SET status = 'completed', completed_at = datetime('now'), "
+                    "fee_amount = ?, net_amount = ? WHERE id = ?",
+                    (fee_cents / 100, net_cents / 100, dispute["transaction_id"]),
+                )
+                credit_first_purchase(txn["buyer_id"])
 
     if action == "refund_buyer":
-        refund_txn(txn)
         notify(
             txn["buyer_id"],
             "system",
@@ -148,21 +171,7 @@ def resolve_dispute(
             "Dispute Resolved",
             f"The dispute for \"{txn['item_title']}\" was resolved in the buyer's favor.",
         )
-    elif action == "release_seller":
-        if txn["status"] != "completed":
-            get_wallet(txn["seller_id"])
-            db.run(
-                "UPDATE wallets SET available_cents = available_cents + ?, "
-                "lifetime_cents = lifetime_cents + ?, updated_at = datetime('now') "
-                "WHERE user_id = ?",
-                (net_cents, net_cents, txn["seller_id"]),
-            )
-            db.run(
-                "UPDATE transactions SET status = 'completed', completed_at = datetime('now'), "
-                "fee_amount = ?, net_amount = ? WHERE id = ?",
-                (fee_cents / 100, net_cents / 100, dispute["transaction_id"]),
-            )
-            credit_first_purchase(txn["buyer_id"])
+    else:
         notify(
             txn["buyer_id"],
             "system",
@@ -175,11 +184,5 @@ def resolve_dispute(
             "Dispute Resolved",
             f"The dispute for \"{txn['item_title']}\" was resolved in your favor. Payment released.",
         )
-
-    db.run(
-        "UPDATE disputes SET status = 'resolved', resolution = ?, resolved_by = ?, "
-        "resolved_at = datetime('now') WHERE id = ?",
-        (resolution or "", user["id"], dispute_id),
-    )
 
     return {"success": True}

@@ -34,7 +34,12 @@ def verify_password(password, hashed):
 
 
 def generate_token(user_id, **extra):
-    payload = {"userId": user_id, "exp": int(time.time()) + ACCESS_TOKEN_TTL_SECONDS}
+    row = db.get("SELECT token_version FROM users WHERE id = ?", (user_id,))
+    payload = {
+        "userId": user_id,
+        "exp": int(time.time()) + ACCESS_TOKEN_TTL_SECONDS,
+        "tokenVersion": int((row or {}).get("token_version") or 0),
+    }
     payload.update(extra)
     return jwt.encode(payload, config.JWT_SECRET, algorithm="HS256")
 

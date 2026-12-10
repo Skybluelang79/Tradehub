@@ -92,34 +92,41 @@ def get_wallet(user_id):
 
 
 def complete_gift_card_purchase(purchase_id):
-    purchase = db.get("SELECT * FROM gift_card_purchases WHERE id = ?", (purchase_id,))
-    if not purchase or purchase["status"] != "pending":
-        return None
-    brand = db.get("SELECT name FROM gift_card_brands WHERE id = ?", (purchase["brand_id"],))
-    brand_name = brand["name"] if brand else TRADEHUB_BRAND_NAME
-    card_id = str(uuid.uuid4())
-    code = generate_gift_code("TRADE")
-    db.run(
-        "INSERT INTO gift_cards (id, code, brand_id, card_type, original_cents, purchase_cents, "
-        "balance_cents, note, status, redeemed_by, redeemed_at, sold_to, sold_at, payment_reference) "
-        "VALUES (?, ?, ?, 'digital', ?, ?, 0, 'Purchased in Gift Mall', 'redeemed', ?, "
-        "datetime('now'), ?, datetime('now'), ?)",
-        (
-            card_id, code, purchase["brand_id"], purchase["amount_cents"],
-            purchase["amount_cents"], purchase["user_id"], purchase["user_id"],
-            purchase["reference"],
-        ),
-    )
-    get_wallet(purchase["user_id"])
-    db.run(
-        "UPDATE wallets SET credit_cents = credit_cents + ?, updated_at = datetime('now') WHERE user_id = ?",
-        (purchase["amount_cents"], purchase["user_id"]),
-    )
-    db.run(
-        "UPDATE gift_card_purchases SET status = 'completed', card_id = ?, completed_at = datetime('now') "
-        "WHERE id = ?",
-        (card_id, purchase["id"]),
-    )
+    with db.transaction():
+        purchase = db.get("SELECT * FROM gift_card_purchases WHERE id = ?", (purchase_id,))
+        if not purchase or purchase["status"] != "pending":
+            return None
+        claim = db.run(
+            "UPDATE gift_card_purchases SET status = 'processing' WHERE id = ? AND status = 'pending'",
+            (purchase["id"],),
+        )
+        if not claim.get("changes"):
+            return None
+        brand = db.get("SELECT name FROM gift_card_brands WHERE id = ?", (purchase["brand_id"],))
+        brand_name = brand["name"] if brand else TRADEHUB_BRAND_NAME
+        card_id = str(uuid.uuid4())
+        code = generate_gift_code("TRADE")
+        db.run(
+            "INSERT INTO gift_cards (id, code, brand_id, card_type, original_cents, purchase_cents, "
+            "balance_cents, note, status, redeemed_by, redeemed_at, sold_to, sold_at, payment_reference) "
+            "VALUES (?, ?, ?, 'digital', ?, ?, 0, 'Purchased in Gift Mall', 'redeemed', ?, "
+            "datetime('now'), ?, datetime('now'), ?)",
+            (
+                card_id, code, purchase["brand_id"], purchase["amount_cents"],
+                purchase["amount_cents"], purchase["user_id"], purchase["user_id"],
+                purchase["reference"],
+            ),
+        )
+        get_wallet(purchase["user_id"])
+        db.run(
+            "UPDATE wallets SET credit_cents = credit_cents + ?, updated_at = datetime('now') WHERE user_id = ?",
+            (purchase["amount_cents"], purchase["user_id"]),
+        )
+        db.run(
+            "UPDATE gift_card_purchases SET status = 'completed', card_id = ?, completed_at = datetime('now') "
+            "WHERE id = ?",
+            (card_id, purchase["id"]),
+        )
     notify(
         purchase["user_id"],
         "payment",
@@ -134,32 +141,36 @@ def complete_gift_card_purchase(purchase_id):
 
 
 def redeem_gift_card(code, user_id):
-    card = db.get(
-        "SELECT * FROM gift_cards WHERE UPPER(code) = ?", (str(code or "").strip().upper(),)
-    )
-    if not card:
-        raise ValueError("Invalid gift card code")
-    if card["status"] == "redeemed":
-        raise ValueError("Gift card already redeemed")
-    if card["status"] == "voided":
-        raise ValueError("Gift card has been voided")
-    if card["balance_cents"] <= 0:
-        raise ValueError("Gift card has no balance")
-    expires = parse_iso(card.get("expires_at"))
-    if expires and expires < utc_now():
-        raise ValueError("Gift card has expired")
+    with db.transaction():
+        card = db.get(
+            "SELECT * FROM gift_cards WHERE UPPER(code) = ?", (str(code or "").strip().upper(),)
+        )
+        if not card:
+            raise ValueError("Invalid gift card code")
+        if card["status"] == "redeemed":
+            raise ValueError("Gift card already redeemed")
+        if card["status"] == "voided":
+            raise ValueError("Gift card has been voided")
+        if card["balance_cents"] <= 0:
+            raise ValueError("Gift card has no balance")
+        expires = parse_iso(card.get("expires_at"))
+        if expires and expires < utc_now():
+            raise ValueError("Gift card has expired")
 
-    balance = card["balance_cents"]
-    db.run(
-        "UPDATE gift_cards SET status = 'redeemed', balance_cents = 0, redeemed_by = ?, "
-        "redeemed_at = datetime('now') WHERE id = ?",
-        (user_id, card["id"]),
-    )
-    get_wallet(user_id)
-    db.run(
-        "UPDATE wallets SET credit_cents = credit_cents + ?, updated_at = datetime('now') WHERE user_id = ?",
-        (balance, user_id),
-    )
+        balance = card["balance_cents"]
+        claim = db.run(
+            "UPDATE gift_cards SET status = 'redeemed', balance_cents = 0, redeemed_by = ?, "
+            "redeemed_at = datetime('now') "
+            "WHERE id = ? AND status NOT IN ('redeemed', 'voided') AND balance_cents > 0",
+            (user_id, card["id"]),
+        )
+        if not claim.get("changes"):
+            raise ValueError("Gift card already redeemed")
+        get_wallet(user_id)
+        db.run(
+            "UPDATE wallets SET credit_cents = credit_cents + ?, updated_at = datetime('now') WHERE user_id = ?",
+            (balance, user_id),
+        )
     return balance
 
 
