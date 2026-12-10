@@ -5,7 +5,7 @@ import uuid
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
-from .. import config, db
+from .. import config, db, two_factor
 from ..deps import require_admin, require_user
 from ..notifications import notify
 from ..paystack import PaystackError, is_paystack_configured, paystack
@@ -75,6 +75,20 @@ def request_payout(user: dict = Depends(require_user), body: dict = Body(...)):
         raise HTTPException(status_code=400, detail={"error": "Invalid payout method"})
     if not details or not isinstance(details, dict):
         raise HTTPException(status_code=400, detail={"error": "Payout details required"})
+
+    row = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
+    if two_factor.user_enabled(row):
+        code = (body.get("twoFactorCode") or "").strip()
+        if not code:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "Two-factor authentication is required for payouts", "code": "2fa_required"},
+            )
+        if not two_factor.consume_code(row, code):
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "Invalid two-factor code", "code": "invalid_2fa"},
+            )
 
     with db.transaction():
         _get_wallet(user["id"])

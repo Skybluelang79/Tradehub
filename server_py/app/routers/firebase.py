@@ -3,7 +3,7 @@ import uuid
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
-from .. import db, security
+from .. import db, security, two_factor
 from ..deps import require_user
 from ..email import send_notification_email
 from ..firebase import send_push_notification, verify_firebase_token
@@ -43,6 +43,9 @@ def firebase_signup(body: dict = Body(...)):
                 "UPDATE users SET firebase_uid = ?, auth_provider = ? WHERE id = ?",
                 (uid, "firebase", user["id"]),
             )
+        gate = two_factor.login_gate(user)
+        if gate:
+            return gate
         token = security.generate_token(user["id"])
         user_data = db.get(f"SELECT {FIREBASE_PROFILE} FROM users WHERE id = ?", (user["id"],))
         return {"token": token, "user": user_data}

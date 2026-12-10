@@ -59,6 +59,9 @@ export function AuthProvider({ children }) {
       if (data?.twoFactorRequired && data?.challengeToken) {
         return { success: false, twoFactorRequired: true, challengeToken: data.challengeToken };
       }
+      if (data?.twoFactorEnrollRequired && data?.enrollToken) {
+        return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
+      }
       setToken(data.token);
       localStorage.setItem('tradehub_token', data.token);
       setUser(data.user);
@@ -90,6 +93,41 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
+  const requestTwoFactorEmail = useCallback(async (challengeToken) => {
+    try {
+      const data = await api.auth.twoFactorRequestEmail({ challengeToken });
+      return { success: true, message: data.message, devCode: data.devCode };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  }, []);
+
+  const startTwoFactorEnrollment = useCallback(async (enrollToken) => {
+    try {
+      const data = await api.auth.twoFactorEnrollSetup({ enrollToken });
+      return { success: true, setup: data };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  }, []);
+
+  const confirmTwoFactorEnrollment = useCallback(async (enrollToken, code) => {
+    setIsLoading(true);
+    try {
+      const data = await api.auth.twoFactorEnrollConfirm({ enrollToken, code });
+      setToken(data.token);
+      localStorage.setItem('tradehub_token', data.token);
+      setUser(data.user);
+      setIsAuthenticated(true);
+      return { success: true, backupCodes: data.backupCodes || [] };
+    } catch (err) {
+      setError(err.message || 'Could not enable two-factor authentication');
+      return { success: false, error: err.message };
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
   // --- Phone number sign-in ---------------------------------------------------
   // Split into two calls so the code entry UI can reuse the same "code sent"
   // state whether the number came from the login form or the settings screen.
@@ -103,6 +141,12 @@ export function AuthProvider({ children }) {
     setError(null);
     try {
       const data = await api.phoneAuth.verify({ phone, code });
+      if (data?.twoFactorRequired && data?.challengeToken) {
+        return { success: false, twoFactorRequired: true, challengeToken: data.challengeToken };
+      }
+      if (data?.twoFactorEnrollRequired && data?.enrollToken) {
+        return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
+      }
       setToken(data.token);
       localStorage.setItem('tradehub_token', data.token);
       setUser(data.user);
@@ -154,6 +198,9 @@ export function AuthProvider({ children }) {
       if (data?.twoFactorRequired && data?.challengeToken) {
         return { success: false, twoFactorRequired: true, challengeToken: data.challengeToken };
       }
+      if (data?.twoFactorEnrollRequired && data?.enrollToken) {
+        return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
+      }
       setToken(data.token);
       localStorage.setItem('tradehub_token', data.token);
       setUser(data.user);
@@ -174,6 +221,9 @@ export function AuthProvider({ children }) {
       const data = await api.auth.social({ provider, token });
       if (data?.twoFactorRequired && data?.challengeToken) {
         return { success: false, twoFactorRequired: true, challengeToken: data.challengeToken };
+      }
+      if (data?.twoFactorEnrollRequired && data?.enrollToken) {
+        return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
       }
       setToken(data.token);
       localStorage.setItem('tradehub_token', data.token);
@@ -353,6 +403,12 @@ export function AuthProvider({ children }) {
       const result = await signInWithPopup(firebaseAuth, provider);
       const idToken = await result.user.getIdToken();
       const data = await api.auth.firebaseSignup({ idToken, name: result.user.displayName });
+      if (data?.twoFactorRequired && data?.challengeToken) {
+        return { success: false, twoFactorRequired: true, challengeToken: data.challengeToken };
+      }
+      if (data?.twoFactorEnrollRequired && data?.enrollToken) {
+        return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
+      }
       setToken(data.token);
       localStorage.setItem('tradehub_token', data.token);
       setUser(data.user);
@@ -380,6 +436,12 @@ export function AuthProvider({ children }) {
       if (name) await fbUpdateProfile(cred.user, { displayName: name });
       const idToken = await cred.user.getIdToken();
       const data = await api.auth.firebaseSignup({ idToken, name });
+      if (data?.twoFactorRequired && data?.challengeToken) {
+        return { success: false, twoFactorRequired: true, challengeToken: data.challengeToken };
+      }
+      if (data?.twoFactorEnrollRequired && data?.enrollToken) {
+        return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
+      }
       setToken(data.token);
       localStorage.setItem('tradehub_token', data.token);
       setUser(data.user);
@@ -406,6 +468,12 @@ export function AuthProvider({ children }) {
       const cred = await signInWithEmailAndPassword(firebaseAuth, email, password);
       const idToken = await cred.user.getIdToken();
       const data = await api.auth.firebaseSignup({ idToken });
+      if (data?.twoFactorRequired && data?.challengeToken) {
+        return { success: false, twoFactorRequired: true, challengeToken: data.challengeToken };
+      }
+      if (data?.twoFactorEnrollRequired && data?.enrollToken) {
+        return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
+      }
       setToken(data.token);
       localStorage.setItem('tradehub_token', data.token);
       setUser(data.user);
@@ -427,6 +495,9 @@ export function AuthProvider({ children }) {
     error,
     login,
     verifyTwoFactorLogin,
+    requestTwoFactorEmail,
+    startTwoFactorEnrollment,
+    confirmTwoFactorEnrollment,
     signup,
     socialLogin,
     logout,

@@ -7,7 +7,7 @@ from datetime import timedelta
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi import Body
 
-from .. import config, db
+from .. import config, db, two_factor
 from ..deps import require_user
 from ..security import generate_refresh_token, generate_token, sql_timestamp
 from webauthn import generate_authentication_options, generate_registration_options
@@ -115,9 +115,7 @@ def _public_credential(row):
 
 def _public_user(user):
     if isinstance(user, dict):
-        u = dict(user)
-        u.pop("password", None)
-        return u
+        return two_factor.strip_secrets(dict(user))
     return user
 
 
@@ -381,5 +379,8 @@ async def login_verify(body: dict = Body(...), request: Request = None):
         (new_counter, cred_row["id"]),
     )
 
+    gate = two_factor.login_gate(user)
+    if gate:
+        return gate
     token = generate_token(user["id"])
     return {"token": token, "refreshToken": generate_refresh_token(user["id"]), "user": _public_user(user)}

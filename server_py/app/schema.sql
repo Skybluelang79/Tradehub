@@ -13,7 +13,11 @@ CREATE TABLE IF NOT EXISTS users (
   rating REAL DEFAULT 0,
   review_count INTEGER DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now')),
-  updated_at TEXT DEFAULT (datetime('now'))
+  updated_at TEXT DEFAULT (datetime('now')),
+  two_factor_enabled INTEGER DEFAULT 0,
+  two_factor_secret TEXT DEFAULT '',
+  two_factor_backup_codes TEXT DEFAULT '[]',
+  two_factor_email_enabled INTEGER DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS items (
@@ -653,6 +657,20 @@ CREATE TABLE IF NOT EXISTS phone_otp_codes (
   expires_at TEXT NOT NULL,
   created_at TEXT DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS email_otp_codes (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  email TEXT DEFAULT '',
+  purpose TEXT NOT NULL DEFAULT '2fa_login',
+  code_hash TEXT NOT NULL,
+  attempts INTEGER DEFAULT 0,
+  consumed INTEGER DEFAULT 0,
+  expires_at TEXT NOT NULL,
+  created_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_otp_user ON email_otp_codes(user_id);
 
 CREATE TABLE IF NOT EXISTS webauthn_credentials (
   id TEXT PRIMARY KEY,

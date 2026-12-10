@@ -79,6 +79,15 @@ APP_URL = os.environ.get("APP_URL", "http://localhost:5173")
 # value instead and require an explicit secret in production.
 ADMIN_PASSWORD = _secret("ADMIN_PASSWORD")
 
+# Admin 2FA is on in production by default (the first login walks the admin
+# through enrollment), while dev/test keeps the password-only path so existing
+# suites and local demos keep working. Users can opt in from their profile, and
+# REQUIRE_USER_2FA turns enrollment into a gate for every account.
+ADMIN_2FA_REQUIRED = os.environ.get(
+    "ADMIN_2FA_REQUIRED", "true" if IS_PRODUCTION else "false"
+).lower() == "true"
+REQUIRE_USER_2FA = os.environ.get("REQUIRE_USER_2FA", "false").lower() == "true"
+
 OTP_PEPPER = os.environ.get("OTP_PEPPER", "")
 SMS_API_KEY = os.environ.get("SMS_API_KEY", "")
 SMS_SENDER = os.environ.get("SMS_SENDER", "TradeHub")

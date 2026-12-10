@@ -10,6 +10,9 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
   const {
     login,
     verifyTwoFactorLogin,
+    requestTwoFactorEmail,
+    startTwoFactorEnrollment,
+    confirmTwoFactorEnrollment,
     isLoading,
     error,
     clearError,
@@ -37,6 +40,14 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
   const [twoFactorCode, setTwoFactorCode] = useState('');
   const [twoFactorBusy, setTwoFactorBusy] = useState(false);
   const [twoFactorError, setTwoFactorError] = useState('');
+  const [emailCodeBusy, setEmailCodeBusy] = useState(false);
+  const [emailCodeMessage, setEmailCodeMessage] = useState('');
+  const [enrollToken, setEnrollToken] = useState('');
+  const [enrollSetup, setEnrollSetup] = useState(null);
+  const [enrollCode, setEnrollCode] = useState('');
+  const [enrollBusy, setEnrollBusy] = useState(false);
+  const [enrollError, setEnrollError] = useState('');
+  const [backupCodes, setBackupCodes] = useState([]);
 
   const passkeySupported = isPasskeySupported();
   const activeBusy = busy || isLoading;
@@ -113,6 +124,31 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
     return Object.keys(errors).length === 0;
   };
 
+  const beginEnrollment = async (token) => {
+    setEnrollToken(token);
+    setEnrollSetup(null);
+    setEnrollCode('');
+    setEnrollError('');
+    const result = await startTwoFactorEnrollment(token);
+    if (result.success) setEnrollSetup(result.setup);
+    else setEnrollError(result.error || 'Could not start two-factor setup');
+  };
+
+  const handleResumeTwoFactor = (result) => {
+    if (result.twoFactorRequired) {
+      setChallengeToken(result.challengeToken);
+      setTwoFactorCode('');
+      setTwoFactorError('');
+      setEmailCodeMessage('');
+      return;
+    }
+    if (result.enrollRequired) {
+      beginEnrollment(result.enrollToken);
+      return;
+    }
+    addToast(result.error || 'Sign-in failed', 'error');
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     clearError();
@@ -146,7 +182,7 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
         addToast('Welcome back!', 'success');
         if (onClose) onClose();
       } else {
-        addToast(result.error || 'Sign-in failed', 'error');
+        handleResumeTwoFactor(result);
       }
       return;
     }
@@ -158,12 +194,8 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
     if (result.success) {
       addToast('Welcome back!', 'success');
       if (onClose) onClose();
-    } else if (result.twoFactorRequired) {
-      setChallengeToken(result.challengeToken);
-      setTwoFactorCode('');
-      setTwoFactorError('');
     } else {
-      addToast(result.error || 'Login failed', 'error');
+      handleResumeTwoFactor(result);
     }
   };
 
@@ -185,6 +217,41 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
     }
   };
 
+  const handleEmailCode = async () => {
+    setEmailCodeBusy(true);
+    setTwoFactorError('');
+    setEmailCodeMessage('');
+    const result = await requestTwoFactorEmail(challengeToken);
+    setEmailCodeBusy(false);
+    if (result.success) {
+      setEmailCodeMessage(result.message || 'Check your email for the code');
+      if (result.devCode) {
+        setTwoFactorCode(result.devCode);
+        addToast(`Dev mode: your code is ${result.devCode}`, 'info');
+      }
+    } else {
+      setTwoFactorError(result.error || 'Could not send the email');
+    }
+  };
+
+  const handleEnrollSubmit = async (e) => {
+    e.preventDefault();
+    if (!enrollCode.trim()) {
+      setEnrollError('Enter the 6-digit code from your app');
+      return;
+    }
+    setEnrollBusy(true);
+    setEnrollError('');
+    const result = await confirmTwoFactorEnrollment(enrollToken, enrollCode.trim());
+    setEnrollBusy(false);
+    if (result.success) {
+      setBackupCodes(result.backupCodes || []);
+      addToast('Two-factor authentication enabled', 'success');
+    } else {
+      setEnrollError(result.error || 'Could not enable two-factor authentication');
+    }
+  };
+
   const handlePasskey = async () => {
     clearError();
     setPasskeyBusy(true);
@@ -198,12 +265,8 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
       if (result.success) {
         addToast('Signed in with your fingerprint', 'success');
         if (onClose) onClose();
-      } else if (result.twoFactorRequired) {
-        setChallengeToken(result.challengeToken);
-        setTwoFactorCode('');
-        setTwoFactorError('');
       } else {
-        addToast(result.error || 'Fingerprint sign-in failed', 'error');
+        handleResumeTwoFactor(result);
       }
     } finally {
       setPasskeyBusy(false);
@@ -230,6 +293,100 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
     setCodeSent(false);
     if (error) clearError();
   };
+
+  if (backupCodes.length) {
+    return (
+      <div className="auth-page">
+        <div className="auth-container">
+          <div className="auth-header">
+            <div className="auth-logo">
+              <TradeHubLogo size={48} />
+            </div>
+            <h1>Save your backup codes</h1>
+            <p>Each code can sign you in once if you lose access to your authenticator app. Store them somewhere safe.</p>
+          </div>
+          <div className="auth-form">
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, fontFamily: 'monospace', textAlign: 'center' }}>
+              {backupCodes.map((code) => (
+                <code key={code} style={{ padding: '8px 10px', background: 'var(--bg-secondary)', borderRadius: 8 }}>{code}</code>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="auth-submit-btn"
+              onClick={() => { if (onClose) onClose(); }}
+            >
+              I've saved my codes
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (enrollToken) {
+    return (
+      <div className="auth-page">
+        <div className="auth-container">
+          <div className="auth-header">
+            <div className="auth-logo">
+              <TradeHubLogo size={48} />
+            </div>
+            <h1>Secure your account</h1>
+            <p>Add an authenticator app to protect your account, then enter the 6-digit code it shows.</p>
+          </div>
+          <div className="auth-form">
+            {enrollError && (
+              <div className="auth-error">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="12" y1="8" x2="12" y2="12" />
+                  <line x1="12" y1="16" x2="12.01" y2="16" />
+                </svg>
+                {enrollError}
+              </div>
+            )}
+            {enrollSetup?.qrDataUrl && (
+              <div style={{ textAlign: 'center' }}>
+                <img src={enrollSetup.qrDataUrl} alt="Authenticator QR code" width={180} height={180} />
+              </div>
+            )}
+            {enrollSetup?.secret && (
+              <div style={{ textAlign: 'center', fontSize: 13, color: 'var(--text-secondary)' }}>
+                Can't scan? Enter this key manually:
+                <div style={{ fontFamily: 'monospace', fontSize: 14, color: 'var(--text-primary)', marginTop: 4, wordBreak: 'break-all' }}>
+                  {enrollSetup.secret}
+                </div>
+              </div>
+            )}
+            <form onSubmit={handleEnrollSubmit} style={{ display: 'contents' }}>
+              <div className="form-group">
+                <label htmlFor="enrollCode">Authentication code</label>
+                <div className="input-wrapper">
+                  <input
+                    type="text"
+                    id="enrollCode"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    placeholder="123456"
+                    value={enrollCode}
+                    onChange={(e) => {
+                      setEnrollCode(e.target.value);
+                      if (enrollError) setEnrollError('');
+                    }}
+                  />
+                </div>
+              </div>
+              <button type="submit" className="auth-submit-btn" disabled={enrollBusy || isLoading}>
+                {enrollBusy || isLoading ? <span className="loading-spinner"></span> : 'Enable & Continue'}
+              </button>
+            </form>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (challengeToken) {
     return (
@@ -283,6 +440,19 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
               {twoFactorBusy || isLoading ? <span className="loading-spinner"></span> : 'Verify & Sign In'}
             </button>
 
+            {emailCodeMessage && (
+              <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>{emailCodeMessage}</p>
+            )}
+
+            <button
+              type="button"
+              className="auth-link-btn"
+              onClick={handleEmailCode}
+              disabled={emailCodeBusy}
+            >
+              {emailCodeBusy ? 'Sending...' : 'Email me a code instead'}
+            </button>
+
             <button
               type="button"
               className="auth-link-btn"
@@ -290,6 +460,7 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
                 setChallengeToken('');
                 setTwoFactorCode('');
                 setTwoFactorError('');
+                setEmailCodeMessage('');
               }}
             >
               Back to sign in
@@ -563,7 +734,9 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
             setChallengeToken(token);
             setTwoFactorCode('');
             setTwoFactorError('');
+            setEmailCodeMessage('');
           }}
+          onEnrollRequired={beginEnrollment}
         />
 
         <div className="auth-footer">

@@ -69,7 +69,7 @@ const PLATFORMS = [
   { id: 'microsoft', name: 'Microsoft', icon: MicrosoftIcon },
 ];
 
-export default function SocialAuthButtons({ onClose, onTwoFactorRequired }) {
+export default function SocialAuthButtons({ onClose, onTwoFactorRequired, onEnrollRequired }) {
   const { socialLogin } = useAuth();
   const { addToast } = useToast();
   const [busy, setBusy] = useState(null);
@@ -84,6 +84,8 @@ export default function SocialAuthButtons({ onClose, onTwoFactorRequired }) {
     if (result.success) {
       addToast('Welcome to TradeHub!', 'success');
       if (onClose) onClose();
+    } else if (result.enrollRequired && onEnrollRequired) {
+      onEnrollRequired(result.enrollToken);
     } else if (result.twoFactorRequired && onTwoFactorRequired) {
       onTwoFactorRequired(result.challengeToken);
     } else if (result.twoFactorRequired) {

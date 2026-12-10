@@ -7,7 +7,7 @@ import bcrypt
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Body
 
-from .. import config, db
+from .. import config, db, two_factor
 from ..deps import require_user
 from ..security import generate_refresh_token, generate_token, sql_timestamp
 from ..sms import is_sms_configured, normalize_phone, send_otp_sms
@@ -105,9 +105,7 @@ def _consume_code(phone, code, purpose):
 
 def _public_user(user):
     if isinstance(user, dict):
-        u = dict(user)
-        u.pop("password", None)
-        return u
+        return two_factor.strip_secrets(dict(user))
     return user
 
 
@@ -154,6 +152,9 @@ def verify_code(body: dict = Body(...)):
         raise HTTPException(status_code=403, detail={"error": "Your account has been banned", "reason": user.get("banned_reason", "")})
     if user["status"] == "suspended":
         raise HTTPException(status_code=403, detail={"error": "Your account has been suspended", "reason": user.get("banned_reason", "")})
+    gate = two_factor.login_gate(user)
+    if gate:
+        return gate
     token = generate_token(user["id"])
     return {"token": token, "refreshToken": generate_refresh_token(user["id"]), "user": _public_user(user)}
 

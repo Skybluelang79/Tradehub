@@ -222,6 +222,10 @@ def apply():
     ensure_column("message_attachments", "encrypted", "INTEGER DEFAULT 0")
     ensure_column("conversations", "is_secure", "INTEGER DEFAULT 0")
     ensure_column("users", "phone_verified", "INTEGER DEFAULT 0")
+    ensure_column("users", "two_factor_enabled", "INTEGER DEFAULT 0")
+    ensure_column("users", "two_factor_secret", "TEXT DEFAULT ''")
+    ensure_column("users", "two_factor_backup_codes", "TEXT DEFAULT '[]'")
+    ensure_column("users", "two_factor_email_enabled", "INTEGER DEFAULT 1")
 
     ensure_column("support_tickets", "context", "TEXT DEFAULT 'general'")
     ensure_column("support_tickets", "handoff", "INTEGER DEFAULT 0")

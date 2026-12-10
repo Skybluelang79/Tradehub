@@ -81,6 +81,19 @@ def send_password_reset_email(email, token):
     )
 
 
+def send_two_factor_code_email(email, code):
+    return send_mail(
+        email,
+        "Your TradeHub verification code",
+        "<h2>Your verification code</h2>"
+        "<p>Enter this code to finish signing in:</p>"
+        '<p style="font-size:28px;letter-spacing:6px;font-weight:700">'
+        f"{html.escape(str(code))}</p>"
+        "<p>This code expires in 10 minutes. If you didn't request it, "
+        "you can safely ignore this email.</p>",
+    )
+
+
 def send_notification_email(email, subject, body):
     safe_subject = html.escape(str(subject or ""))
     safe_body = html.escape(str(body or ""))
