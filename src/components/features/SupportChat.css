@@ -1,7 +1,7 @@
 .support-launch {
   position: fixed;
   right: 20px;
-  bottom: calc(88px + var(--safe-area-bottom));
+  bottom: calc(112px + var(--safe-area-bottom));
   z-index: 101;
   width: 54px;
   height: 54px;
@@ -36,7 +36,7 @@
 .support-chat-panel {
   position: fixed;
   right: 20px;
-  bottom: calc(152px + var(--safe-area-bottom));
+  bottom: calc(176px + var(--safe-area-bottom));
   z-index: 102;
   width: min(370px, calc(100vw - 32px));
   height: min(600px, calc(100vh - 180px));
@@ -414,14 +414,14 @@
   .support-chat-panel {
     right: 12px;
     left: 12px;
-    bottom: calc(142px + var(--safe-area-bottom));
+    bottom: calc(166px + var(--safe-area-bottom));
     width: auto;
     height: min(560px, calc(100vh - 162px - var(--safe-area-bottom)));
   }
 
   .support-launch {
     right: 14px;
-    bottom: calc(82px + var(--safe-area-bottom));
+    bottom: calc(106px + var(--safe-area-bottom));
     width: 48px;
     height: 48px;
   }
