@@ -692,16 +692,12 @@ export default function ItemDetail() {
     try {
       await api.reports.create({ itemId: selectedItem?.id, reason, description: reportDetails });
       addToast('Report submitted. Our team will review it shortly.', 'success');
+      setShowReportModal(false);
+      setReportCategory('');
+      setReportDetails('');
     } catch (err) {
-      if (err.message === 'Failed to fetch') {
-        addToast('Report submitted (offline). Our team will review it shortly.', 'success');
-      } else {
-        addToast(err.message || 'Failed to submit report', 'error');
-      }
+      addToast(err.message || 'Failed to submit report', 'error');
     }
-    setShowReportModal(false);
-    setReportCategory('');
-    setReportDetails('');
   };
 
   const handleSubmitReview = async () => {
@@ -934,12 +930,12 @@ export default function ItemDetail() {
 
         <p className="detail-description">{selectedItem.description}</p>
 
-        <div className="ai-assist">
+        <div className="detail-card detail-card--ai">
           <div className="ai-assist-head">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
               <path d="M12 2l1.9 5.6L19.5 9l-5.6 1.9L12 16.5l-1.9-5.6L4.5 9l5.6-1.4L12 2zM19 14l.9 2.6 2.6.9-2.6.9-.9 2.6-.9-2.6-2.6-.9 2.6-.9.9-2.6z" />
             </svg>
-            AI Assistant
+            <span>AI Assistant</span>
           </div>
           <div className="ai-assist-actions">
             <button type="button" className="ai-assist-btn" onClick={checkPrice} disabled={guideBusy}>
@@ -1114,50 +1110,54 @@ export default function ItemDetail() {
       )}
 
       {!isOwnItem && selectedItem.status === 'active' && (
-        <div className="detail-actions">
-          {isAuction && auctionActive ? (
-            <button className="detail-action-btn primary buy-now-btn" onClick={scrollToAuction}>
-              <ClockIcon size={20} />
-              Place Bid
+        <div className="detail-action-groups">
+          <div className="detail-actions detail-actions--primary">
+            {isAuction && auctionActive ? (
+              <button className="detail-action-btn primary buy-now-btn" onClick={scrollToAuction}>
+                <ClockIcon size={20} />
+                Place Bid
+              </button>
+            ) : (
+              <button className="detail-action-btn primary buy-now-btn" onClick={handleBuyClick}>
+                <CardIcon size={20} />
+                Buy Now
+              </button>
+            )}
+            {!isAuction && (
+              <button className="detail-action-btn secondary" onClick={handleAddToCart}>
+                <PackageIcon size={20} />
+                Add to Cart
+              </button>
+            )}
+            {!isAuction && (
+              <button className="detail-action-btn secondary" onClick={openOfferModal}>
+                <ShieldIcon size={20} />
+                Make Offer
+              </button>
+            )}
+          </div>
+          <div className="detail-actions detail-actions--secondary">
+            <button className="detail-action-btn secondary" onClick={() => setShowReviewModal(true)}>
+              <StarIcon size={20} />
+              Review
             </button>
-          ) : (
-            <button className="detail-action-btn primary buy-now-btn" onClick={handleBuyClick}>
-              <CardIcon size={20} />
-              Buy Now
-            </button>
-          )}
-          {!isAuction && (
-            <button className="detail-action-btn secondary" onClick={handleAddToCart}>
-              <PackageIcon size={20} />
-              Add to Cart
-            </button>
-          )}
-          {!isAuction && (
-            <button className="detail-action-btn secondary" onClick={openOfferModal}>
+            <button className="detail-action-btn secondary" onClick={() => { setSelectedItem(null); setActiveTab('payments'); }}>
               <ShieldIcon size={20} />
-              Make Offer
+              Safe Pay
             </button>
-          )}
-          <button className="detail-action-btn secondary" onClick={() => setShowReviewModal(true)}>
-            <StarIcon size={20} />
-            Review
-          </button>
-          <button className="detail-action-btn secondary" onClick={() => { setSelectedItem(null); setActiveTab('payments'); }}>
-            <ShieldIcon size={20} />
-            Safe Pay
-          </button>
-          <button className="detail-action-btn secondary" onClick={handleShareLocation}>
-            <MapPinIcon size={20} />
-            Share Loc
-          </button>
-          <button className="detail-action-btn secondary" onClick={() => setShowReportModal(true)}>
-            <FlagIconSvg size={20} />
-            Report
-          </button>
-          <button className="detail-action-btn secondary" onClick={handleMessage}>
-            <MessageIcon size={20} />
-            Message
-          </button>
+            <button className="detail-action-btn secondary" onClick={handleShareLocation}>
+              <MapPinIcon size={20} />
+              Share Location
+            </button>
+            <button className="detail-action-btn secondary" onClick={handleMessage}>
+              <MessageIcon size={20} />
+              Message
+            </button>
+            <button className="detail-action-btn secondary danger-outline" onClick={() => setShowReportModal(true)}>
+              <FlagIconSvg size={20} />
+              Report
+            </button>
+          </div>
         </div>
       )}
 
