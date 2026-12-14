@@ -16,7 +16,8 @@ ENV PYTHONUNBUFFERED=1 \
     PORT=3001 \
     DB_PATH=/data/tradehub.db \
     UPLOADS_DIR=/data/uploads \
-    FRONTEND_DIST=/app/dist
+    FRONTEND_DIST=/app/dist \
+    NODE_ENV=production
 
 WORKDIR /app
 

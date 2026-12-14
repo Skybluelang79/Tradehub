@@ -151,7 +151,7 @@ def test_create_intent_credit_only_and_in_progress():
 
 
 def test_create_intent_demo_card_reserves_item():
-    item = make_item(SELLER_TOKEN, price=5000)
+    item = make_item(SELLER_TOKEN, price=5000, payload={"quantity": 1})
     res = client.post("/api/payments/create-intent", json={"itemId": item["id"], "method": "card"}, headers=auth(BUYER_TOKEN))
     assert res.status_code == 200, res.text
     body = res.json()
@@ -229,7 +229,7 @@ def test_cart_checkout_demo():
 
 
 def test_confirm_receipt_finalizes_and_credits_seller():
-    item = make_item(SELLER_TOKEN, price=4000)
+    item = make_item(SELLER_TOKEN, price=4000, payload={"quantity": 1})
     intent = client.post("/api/payments/create-intent", json={"itemId": item["id"], "method": "card"}, headers=auth(BUYER_TOKEN)).json()
     txn_id = intent["transactionId"]
 
@@ -412,7 +412,7 @@ def test_verify_rejects_amount_mismatch(monkeypatch):
 
 
 def test_refund_does_not_mark_refunded_when_gateway_fails(monkeypatch):
-    item = make_item(SELLER_TOKEN, price=2000)
+    item = make_item(SELLER_TOKEN, price=2000, payload={"quantity": 1})
     intent = client.post(
         "/api/payments/create-intent",
         json={"itemId": item["id"], "method": "card"},

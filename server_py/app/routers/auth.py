@@ -183,7 +183,7 @@ def update_me(user: dict = Depends(require_user), body: dict = Body(...)):
     updates = []
     params = []
 
-    for field in ("name", "username", "bio", "phone", "avatar"):
+    for field in ("name", "username", "bio", "avatar"):
         if field in body:
             value = body[field]
             if field == "username":

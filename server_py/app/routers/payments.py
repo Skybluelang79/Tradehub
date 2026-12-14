@@ -90,28 +90,58 @@ def get_fee_rate_for_seller(seller_id):
 
 
 def reserve_item(item_id, variant_option_id=None, quantity=1):
+    """Atomically reserve ``quantity`` units of a listing.
+
+    Returns False when the requested units are no longer available. Variant
+    listings decrement the variant's stock; non-variant listings decrement the
+    item's ``quantity`` column. A listing only flips to 'sold' once its
+    remaining stock reaches zero, so a single purchase no longer oversells a
+    multi-quantity listing.
+    """
     if not item_id:
         return False
+    qty = max(1, int(quantity or 1))
+    if variant_option_id:
+        claimed = db.run(
+            "UPDATE item_variant_options SET stock = stock - ? "
+            "WHERE id = ? AND item_id = ? AND stock >= ?",
+            (qty, variant_option_id, item_id, qty),
+        )
+        if not claimed.get("changes"):
+            return False
+        db.run(
+            "UPDATE items SET status = 'sold' WHERE id = ? AND NOT EXISTS ("
+            "SELECT 1 FROM item_variant_options WHERE item_id = ? AND stock > 0)",
+            (item_id, item_id),
+        )
+        return True
     claimed = db.run(
-        "UPDATE items SET status = 'sold' WHERE id = ? AND status = 'active'", (item_id,)
+        "UPDATE items SET quantity = quantity - ? "
+        "WHERE id = ? AND status = 'active' AND quantity >= ?",
+        (qty, item_id, qty),
     )
     if not claimed.get("changes"):
         return False
-    if variant_option_id:
-        db.run(
-            "UPDATE item_variant_options SET stock = MAX(0, stock - ?) WHERE id = ? AND item_id = ?",
-            (max(1, int(quantity or 1)), variant_option_id, item_id),
-        )
+    db.run("UPDATE items SET status = 'sold' WHERE id = ? AND quantity <= 0", (item_id,))
     return True
 
 
-def restore_variant_stock(item_id, variant_option_id=None, quantity=1):
-    if not item_id or not variant_option_id:
+def restore_item_stock(item_id, variant_option_id=None, quantity=1):
+    """Return previously reserved units to the listing (refunds/cancellations)."""
+    if not item_id:
         return
-    db.run(
-        "UPDATE item_variant_options SET stock = stock + ? WHERE id = ? AND item_id = ?",
-        (max(1, int(quantity or 1)), variant_option_id, item_id),
-    )
+    qty = max(1, int(quantity or 1))
+    if variant_option_id:
+        db.run(
+            "UPDATE item_variant_options SET stock = stock + ? WHERE id = ? AND item_id = ?",
+            (qty, variant_option_id, item_id),
+        )
+    else:
+        db.run("UPDATE items SET quantity = quantity + ? WHERE id = ?", (qty, item_id))
+
+
+def restore_variant_stock(item_id, variant_option_id=None, quantity=1):
+    restore_item_stock(item_id, variant_option_id, quantity)
 
 
 def get_variant_option(item_id, option_id):
@@ -1453,11 +1483,31 @@ def expire_awaiting_payment(txn):
     return True
 
 
+def _has_open_dispute(transaction_id):
+    return db.get(
+        "SELECT 1 FROM disputes WHERE transaction_id = ? AND status = 'open' LIMIT 1",
+        (transaction_id,),
+    ) is not None
+
+
+def _has_open_return(txn):
+    order_id = txn.get("order_id")
+    if not order_id:
+        return False
+    return db.get(
+        "SELECT 1 FROM returns WHERE order_id = ? AND status IN ('requested', 'approved') LIMIT 1",
+        (order_id,),
+    ) is not None
+
+
 def finalize_completed(txn):
     if not txn or txn["status"] != "pending":
         return False
     if txn.get("method") == "auction":
         logger.error("Refusing to release unpaid auction transaction %s", txn["id"])
+        return False
+    if _has_open_dispute(txn["id"]) or _has_open_return(txn):
+        logger.warning("Refusing to release escrow for %s: open dispute/return", txn["id"])
         return False
     claimed = db.run(
         "UPDATE transactions SET status = 'completed', completed_at = datetime('now') "
@@ -1466,7 +1516,7 @@ def finalize_completed(txn):
     )
     if not claimed.get("changes"):
         return False
-    db.run("UPDATE items SET status = 'sold' WHERE id = ?", (txn["item_id"],))
+    db.run("UPDATE items SET status = 'sold' WHERE id = ? AND quantity <= 0", (txn["item_id"],))
     log_payment_event(txn["id"], txn["buyer_id"], "escrow_released", "Payment released to seller", "info")
 
     amount_cents = round(convert(txn["amount"], txn.get("currency") or DEFAULT_CURRENCY, DEFAULT_CURRENCY) * 100)
@@ -1587,6 +1637,7 @@ def refund_txn(txn, opts=None):
         (credit_cents + gateway_cents, txn["id"]),
     )
     if not opts.get("keep_item_sold"):
+        restore_item_stock(txn["item_id"], txn.get("variant_option_id"), txn.get("quantity") or 1)
         db.run("UPDATE items SET status = 'active' WHERE id = ?", (txn["item_id"],))
     log_payment_event(
         txn["id"], txn["buyer_id"], "refund_completed", "Transaction refunded", "info",
@@ -1646,7 +1697,11 @@ def confirm_payment(txn_id: str, user: dict = Depends(require_user)):
         raise HTTPException(status_code=403, detail={"error": "Not authorized"})
     if txn["status"] != "pending":
         raise HTTPException(status_code=400, detail={"error": "Payment is not in escrow"})
-    finalize_completed(txn)
+    if not finalize_completed(txn):
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "Escrow cannot be released while a dispute or return is open"},
+        )
     return {"success": True}
 
 
@@ -1688,7 +1743,11 @@ def confirm_receipt(txn_id: str, user: dict = Depends(require_user)):
         raise HTTPException(status_code=403, detail={"error": "Only the buyer can confirm receipt"})
     if txn["status"] != "pending":
         raise HTTPException(status_code=400, detail={"error": "Payment is not in escrow"})
-    finalize_completed(txn)
+    if not finalize_completed(txn):
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "Escrow cannot be released while a dispute or return is open"},
+        )
     return {"success": True}
 
 
