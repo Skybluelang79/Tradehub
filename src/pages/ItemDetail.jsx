@@ -928,6 +928,11 @@ export default function ItemDetail() {
           )}
         </div>
 
+        <div className="detail-trust-note">
+          <ShieldIcon size={16} />
+          <span>Escrow protected. Pay only when the handoff is confirmed.</span>
+        </div>
+
         <p className="detail-description">{selectedItem.description}</p>
 
         <div className="detail-card detail-card--ai">
@@ -1123,6 +1128,8 @@ export default function ItemDetail() {
                 Buy Now
               </button>
             )}
+          </div>
+          <div className="detail-actions detail-actions--secondary">
             {!isAuction && (
               <button className="detail-action-btn secondary" onClick={handleAddToCart}>
                 <PackageIcon size={20} />
@@ -1135,29 +1142,28 @@ export default function ItemDetail() {
                 Make Offer
               </button>
             )}
-          </div>
-          <div className="detail-actions detail-actions--secondary">
-            <button className="detail-action-btn secondary" onClick={() => setShowReviewModal(true)}>
-              <StarIcon size={20} />
-              Review
-            </button>
-            <button className="detail-action-btn secondary" onClick={() => { setSelectedItem(null); setActiveTab('payments'); }}>
-              <ShieldIcon size={20} />
-              Safe Pay
-            </button>
             <button className="detail-action-btn secondary" onClick={handleShareLocation}>
               <MapPinIcon size={20} />
-              Share Location
+              Share my location
             </button>
             <button className="detail-action-btn secondary" onClick={handleMessage}>
               <MessageIcon size={20} />
               Message
             </button>
-            <button className="detail-action-btn secondary danger-outline" onClick={() => setShowReportModal(true)}>
-              <FlagIconSvg size={20} />
-              Report
-            </button>
           </div>
+          <details className="detail-more-actions">
+            <summary>More actions</summary>
+            <div className="detail-more-actions-body">
+              <button className="detail-more-action-btn" onClick={() => setShowReviewModal(true)}>
+                <StarIcon size={18} />
+                <span>Write a review</span>
+              </button>
+              <button className="detail-more-action-btn danger" onClick={() => setShowReportModal(true)}>
+                <FlagIconSvg size={18} />
+                <span>Report listing</span>
+              </button>
+            </div>
+          </details>
         </div>
       )}
 
