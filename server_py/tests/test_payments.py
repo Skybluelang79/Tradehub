@@ -162,11 +162,12 @@ def test_create_intent_demo_card_reserves_item():
     txn = db.get("SELECT * FROM transactions WHERE id = ?", (body["transactionId"],))
     assert txn["status"] == "pending"
     assert txn["paystack_reference"].startswith("demo_")
-    assert db.get("SELECT status FROM items WHERE id = ?", (item["id"],))["status"] == "sold"
+    row = db.get("SELECT status, quantity FROM items WHERE id = ?", (item["id"],))
+    assert row["status"] == "active"
+    assert row["quantity"] == 4
 
     sold = client.post("/api/payments/create-intent", json={"itemId": item["id"], "method": "card"}, headers=auth(BUYER_TOKEN))
-    assert sold.status_code == 400
-    assert "already sold" in sold.json()["error"]
+    assert sold.status_code == 200, sold.text
 
 
 def test_saved_card_requires_paystack():
@@ -243,7 +244,9 @@ def test_confirm_receipt_finalizes_and_credits_seller():
     wallet = db.get("SELECT * FROM wallets WHERE user_id = ?", (SELLER_ID,))
     assert wallet["available_cents"] == 380000
     assert wallet["lifetime_cents"] == 380000
-    assert db.get("SELECT status FROM items WHERE id = ?", (item["id"],))["status"] == "sold"
+    row = db.get("SELECT status, quantity FROM items WHERE id = ?", (item["id"],))
+    assert row["status"] == "active"
+    assert row["quantity"] == 4
 
 
 def test_refund_completed_claws_back_wallet():
@@ -441,7 +444,9 @@ def test_refund_does_not_mark_refunded_when_gateway_fails(monkeypatch):
     assert txn["status"] == "completed"
     after = db.get("SELECT * FROM wallets WHERE user_id = ?", (SELLER_ID,))
     assert after["available_cents"] == before["available_cents"]
-    assert db.get("SELECT status FROM items WHERE id = ?", (item["id"],))["status"] == "sold"
+    row = db.get("SELECT status, quantity FROM items WHERE id = ?", (item["id"],))
+    assert row["status"] == "active"
+    assert row["quantity"] == 4
 
 
 def test_finalize_completed_is_idempotent():

@@ -26,11 +26,20 @@ export function AuthProvider({ children }) {
         } catch {
           setToken(null);
           localStorage.removeItem('tradehub_token');
+          setUser(null);
+          setIsAuthenticated(false);
         }
       }
       setIsLoading(false);
     };
+    const onExpired = () => {
+      setUser(null);
+      setIsAuthenticated(false);
+      setError('Session expired. Please sign in again.');
+    };
+    window.addEventListener('authSessionExpired', onExpired);
     initAuth();
+    return () => window.removeEventListener('authSessionExpired', onExpired);
   }, []);
 
   // Keep the display currency in sync with the signed-in user's preference so

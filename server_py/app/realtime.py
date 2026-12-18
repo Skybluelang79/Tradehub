@@ -107,13 +107,15 @@ async def connect(sid, environ, auth):
     try:
         decoded = decode_token(token)
         user = db.get(
-            "SELECT id, name, avatar, status, is_admin AS is_admin FROM users WHERE id = ?",
+            "SELECT id, name, avatar, status, is_admin AS is_admin, token_version FROM users WHERE id = ?",
             (decoded.get("userId"),),
         )
         if not user:
             raise socketio.exceptions.ConnectionRefusedError("User not found")
         if user["status"] in ("banned", "suspended"):
             raise socketio.exceptions.ConnectionRefusedError("Account unavailable")
+        if int(user.get("token_version") or 0) != int(decoded.get("tokenVersion") or 0):
+            raise socketio.exceptions.ConnectionRefusedError("Session expired")
     except socketio.exceptions.ConnectionRefusedError:
         raise
     except Exception:

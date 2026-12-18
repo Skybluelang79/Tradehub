@@ -7,7 +7,12 @@ from fastapi import APIRouter, HTTPException, Request
 from .. import config, db, orders_service
 from ..notifications import notify
 from ..paystack import verify_paystack_webhook
-from .payments import refund_txn, refund_oversold, settle_awaiting_transactions
+from .payments import (
+    _expected_payment_minor_units,
+    refund_txn,
+    refund_oversold,
+    settle_awaiting_transactions,
+)
 from .subscriptions import activate_plan, plan_id_for_code
 
 logger = logging.getLogger("tradehub")
@@ -40,18 +45,35 @@ def _handle_paystack_event(event_type, data):
             "SELECT * FROM transactions WHERE paystack_reference = ? AND status = 'awaiting_payment'",
             (reference,),
         )
-        won, lost = settle_awaiting_transactions(txns)
-        for txn in won:
-            notify(
-                txn["buyer_id"],
-                "payment",
-                "Payment Received",
-                f'Payment for "{txn["item_title"]}" was received and is held in escrow.',
-            )
-        for txn in lost:
-            refund_oversold(txn)
-        if won:
-            orders_service.mark_order_paid(reference=reference)
+        if txns:
+            expected_minor, expected_currency = _expected_payment_minor_units(txns)
+            try:
+                paid_minor = int(data.get("amount")) if data.get("amount") is not None else None
+            except (TypeError, ValueError):
+                paid_minor = None
+            paid_currency = str(data.get("currency") or "").upper()
+            if expected_minor is None or paid_minor != expected_minor or paid_currency != expected_currency:
+                logger.error(
+                    "Paystack webhook amount/currency mismatch for %s (expected %s %s, got %s %s)",
+                    reference,
+                    expected_minor,
+                    expected_currency,
+                    paid_minor,
+                    paid_currency,
+                )
+                return
+            won, lost = settle_awaiting_transactions(txns)
+            for txn in won:
+                notify(
+                    txn["buyer_id"],
+                    "payment",
+                    "Payment Received",
+                    f'Payment for "{txn["item_title"]}" was received and is held in escrow.',
+                )
+            for txn in lost:
+                refund_oversold(txn)
+            if won:
+                orders_service.mark_order_paid(reference=reference)
 
         # Pending plan upgrade activated by reference. This covers callbacks
         # that omit metadata but persisted pending_plan + paystack_reference.

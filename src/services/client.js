@@ -48,6 +48,10 @@ async function request(path, options = {}) {
       localStorage.removeItem('tradehub_admin_token');
       window.dispatchEvent(new CustomEvent('adminSessionExpired'));
     }
+    if (!options.asAdmin && !options.skipAuthHandling && res.status === 401 && token) {
+      setToken(null);
+      window.dispatchEvent(new CustomEvent('authSessionExpired'));
+    }
     const error = new Error((data && data.error) || `Request failed: ${res.status}`);
     error.status = res.status;
     error.code = data?.code;

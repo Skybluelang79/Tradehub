@@ -90,38 +90,77 @@ def get_fee_rate_for_seller(seller_id):
 
 
 def reserve_item(item_id, variant_option_id=None, quantity=1):
-    """Atomically claim a listing (and its variant stock) for a buyer.
+    """Atomically claim listing/variant stock for a buyer.
 
-    Returns False when the listing is no longer active or the variant does not
-    have enough stock. Any partial claim is compensated so the caller can treat
-    False as "not reserved, nothing changed".
+    Returns False when unavailable; compensates partial claims so False means
+    "nothing reserved". Supports multi-quantity listings.
     """
     if not item_id:
         return False
     qty = max(1, int(quantity or 1))
-    claimed = db.run(
-        "UPDATE items SET status = 'sold' WHERE id = ? AND status = 'active'", (item_id,)
-    )
-    if not claimed.get("changes"):
-        return False
+
     if variant_option_id:
         option = db.get(
             "SELECT stock FROM item_variant_options WHERE id = ? AND item_id = ?",
             (variant_option_id, item_id),
         )
-        if option and option["stock"] is not None:
+        if not option:
+            return False
+        if option.get("stock") is not None:
             decremented = db.run(
                 "UPDATE item_variant_options SET stock = stock - ? "
                 "WHERE id = ? AND item_id = ? AND stock >= ?",
                 (qty, variant_option_id, item_id, qty),
             )
             if not decremented.get("changes"):
-                db.run(
-                    "UPDATE items SET status = 'active' WHERE id = ? AND status = 'sold'",
-                    (item_id,),
-                )
                 return False
-    return True
+        # Keep item quantity in sync when tracked.
+        claimed = db.run(
+            """
+            UPDATE items
+            SET quantity = CASE
+                    WHEN quantity IS NULL THEN quantity
+                    WHEN quantity >= ? THEN quantity - ?
+                    ELSE quantity
+                END,
+                status = CASE
+                    WHEN quantity IS NULL THEN 'sold'
+                    WHEN quantity - ? <= 0 THEN 'sold'
+                    ELSE 'active'
+                END
+            WHERE id = ? AND status = 'active'
+              AND (quantity IS NULL OR quantity >= ?)
+            """,
+            (qty, qty, qty, item_id, qty),
+        )
+        if not claimed.get("changes"):
+            if option.get("stock") is not None:
+                db.run(
+                    "UPDATE item_variant_options SET stock = stock + ? WHERE id = ? AND item_id = ?",
+                    (qty, variant_option_id, item_id),
+                )
+            return False
+        return True
+
+    claimed = db.run(
+        """
+        UPDATE items
+        SET quantity = CASE
+                WHEN quantity IS NULL THEN quantity
+                WHEN quantity >= ? THEN quantity - ?
+                ELSE quantity
+            END,
+            status = CASE
+                WHEN quantity IS NULL THEN 'sold'
+                WHEN quantity - ? <= 0 THEN 'sold'
+                ELSE 'active'
+            END
+        WHERE id = ? AND status = 'active'
+          AND (quantity IS NULL OR quantity >= ?)
+        """,
+        (qty, qty, qty, item_id, qty),
+    )
+    return bool(claimed.get("changes"))
 
 
 def restore_variant_stock(item_id, variant_option_id=None, quantity=1):
@@ -130,6 +169,23 @@ def restore_variant_stock(item_id, variant_option_id=None, quantity=1):
     db.run(
         "UPDATE item_variant_options SET stock = stock + ? WHERE id = ? AND item_id = ?",
         (max(1, int(quantity or 1)), variant_option_id, item_id),
+    )
+
+
+def restore_item_stock(item_id, variant_option_id=None, quantity=1):
+    if not item_id:
+        return
+    qty = max(1, int(quantity or 1))
+    if variant_option_id:
+        restore_variant_stock(item_id, variant_option_id, qty)
+    db.run(
+        """
+        UPDATE items
+        SET quantity = CASE WHEN quantity IS NULL THEN quantity ELSE quantity + ? END,
+            status = CASE WHEN status = 'sold' THEN 'active' ELSE status END
+        WHERE id = ?
+        """,
+        (qty, item_id),
     )
 
 
@@ -1437,12 +1493,19 @@ def verify_payment(reference: str, user: dict = Depends(require_user)):
             and str(txns[0].get("paystack_reference") or "").startswith("demo_")
         )
         if demo:
-            for txn in active:
-                db.run("UPDATE transactions SET status = 'pending' WHERE id = ?", (txn["id"],))
-                reserve_item(txn["item_id"])
+            won, lost = settle_awaiting_transactions(active)
+            for txn in won:
                 notify(txn["buyer_id"], "payment", "Payment Received",
                        f"Demo payment for \"{txn['item_title']}\" is held in escrow.")
-            orders_service.mark_order_paid(reference=reference)
+            for txn in lost:
+                refund_oversold(txn)
+            if won:
+                orders_service.mark_order_paid(reference=reference)
+            else:
+                return {
+                    "status": "refunded", "success": True, "refunded": True, "demo": True,
+                    "transactionId": active[0]["id"], "transactionIds": [t["id"] for t in active],
+                }
             return {
                 "status": "pending", "success": True, "demo": True,
                 "transactionId": active[0]["id"], "transactionIds": [t["id"] for t in active],
@@ -1540,7 +1603,12 @@ def finalize_completed(txn):
     )
     if not claimed.get("changes"):
         return False
-    db.run("UPDATE items SET status = 'sold' WHERE id = ?", (txn["item_id"],))
+    # reserve_item() already decremented stock and marked sold-out items; do not
+    # force-sell multi-quantity listings that still have remaining stock.
+    db.run(
+        "UPDATE items SET status = 'sold' WHERE id = ? AND (quantity IS NULL OR quantity <= 0)",
+        (txn["item_id"],),
+    )
     log_payment_event(txn["id"], txn["buyer_id"], "escrow_released", "Payment released to seller", "info")
 
     amount_cents = round(convert(txn["amount"], txn.get("currency") or DEFAULT_CURRENCY, DEFAULT_CURRENCY) * 100)
@@ -1672,7 +1740,7 @@ def refund_txn(txn, opts=None):
             (credit_cents + gateway_cents, txn["id"]),
         )
         if not opts.get("keep_item_sold"):
-            db.run("UPDATE items SET status = 'active' WHERE id = ?", (txn["item_id"],))
+            restore_item_stock(txn["item_id"], txn.get("variant_option_id"), txn.get("quantity") or 1)
         log_payment_event(
             txn["id"], txn["buyer_id"], "refund_completed", "Transaction refunded", "info",
             {"reason": opts.get("reason") or opts.get("resolution") or ""},
