@@ -574,17 +574,6 @@ export default function Login({ onSwitchToSignup, onForgotPassword, onClose }) {
           </div>
         )}
 
-        <SocialAuthButtons
-          onClose={onClose}
-          onTwoFactorRequired={(token) => {
-            setChallengeToken(token);
-            setTwoFactorCode('');
-            setTwoFactorError('');
-            setEmailCodeMessage('');
-          }}
-          onEnrollRequired={beginEnrollment}
-        />
-
         <div className="auth-footer">
           <p>
             Don't have an account?{' '}
