@@ -71,22 +71,73 @@ def platform_fee_percent():
     return 10
 
 
-def get_fee_rate_for_seller(seller_id):
+def _setting_float(key, default):
+    try:
+        row = db.get("SELECT value FROM platform_settings WHERE key = ?", (key,))
+        v = float(row["value"]) if row and row["value"] not in (None, "") else float(default)
+        return v
+    except Exception:
+        return float(default)
+
+
+def is_gift_card_item(item):
+    cat = str((item or {}).get("category") or "").strip().lower()
+    return cat in {"gift cards", "gift card", "gift_cards", "giftcards"}
+
+
+def get_fee_rate_for_seller(seller_id, item=None):
     admin_percent = platform_fee_percent()
     platform_rate = admin_percent / 100 if admin_percent >= 0 else 0.10
+    plan = "free"
     try:
         sub = db.get(
             "SELECT plan, status, trial_end, current_period_end FROM subscriptions WHERE user_id = ? LIMIT 1",
             (seller_id,),
         )
-        effective_plan = get_effective_plan(sub)
-        if effective_plan != "free":
-            plan_rate = get_plan(effective_plan)["fee"]
+        plan = get_effective_plan(sub)
+        if plan != "free":
+            plan_rate = get_plan(plan)["fee"]
             if plan_rate < platform_rate:
-                return plan_rate
+                platform_rate = plan_rate
     except Exception:
         pass
+
+    # Gift cards operate on thinner margins; cap below physical-goods commission.
+    if is_gift_card_item(item):
+        default = 0.02 if plan == "free" else 0.015
+        key = "gift_card_fee_percent_basic" if plan == "free" else "gift_card_fee_percent_premium"
+        gift_rate = _setting_float(key, default * 100) / 100
+        return min(platform_rate, max(0.0, gift_rate))
     return platform_rate
+
+
+def payment_processing_fee_cents(*, charge_cents, currency, method, international_card=False):
+    """Buyer-paid processing surcharge. Local NGN rails absorbed; intl card passed through."""
+    charge_cents = max(0, int(charge_cents or 0))
+    if charge_cents <= 0:
+        return 0, None
+    method = normalize_payment_method(method)
+    currency = str(currency or DEFAULT_CURRENCY).upper()
+    is_local_ngn = currency == "NGN" and method in ("card", "bank", "bank_transfer", "ussd", "qr", "mobile_money")
+    if is_local_ngn and not international_card:
+        return 0, None
+    # International/cross-border card surcharge (uncapped by local cap).
+    if method == "card" and (international_card or currency != "NGN"):
+        percent = _setting_float("international_card_fee_percent", 3.9)
+        cents = int(round(charge_cents * (percent / 100)))
+        return max(0, cents), {"type": "international_card", "percent": percent, "cents": cents}
+    return 0, None
+
+
+def fx_fee_cents(*, amount_cents, from_currency, to_currency):
+    from_currency = str(from_currency or DEFAULT_CURRENCY).upper()
+    to_currency = str(to_currency or DEFAULT_CURRENCY).upper()
+    amount_cents = max(0, int(amount_cents or 0))
+    if amount_cents <= 0 or from_currency == to_currency:
+        return 0, None
+    percent = _setting_float("fx_spread_percent", 2.0)
+    cents = int(round(amount_cents * (percent / 100)))
+    return max(0, cents), {"type": "fx_spread", "percent": percent, "from": from_currency, "to": to_currency, "cents": cents}
 
 
 def reserve_item(item_id, variant_option_id=None, quantity=1):
@@ -589,7 +640,18 @@ def build_checkout(body, user_id):
     }
     shipping_cents, shipping_breakdown = commerce.calculate_shipping([line], fulfillment_method)
     tax_cents, tax_breakdown, tax_config = commerce.calculate_tax(merchandise_cents)
-    total_cents = merchandise_cents + shipping_cents + tax_cents
+    pre_fee_total_cents = merchandise_cents + shipping_cents + tax_cents
+    fx_cents, fx_fee = fx_fee_cents(
+        amount_cents=merchandise_cents, from_currency=item_currency, to_currency=settlement_currency
+    )
+    buyer_international = bool(body.get("internationalCard"))
+    processing_cents, processing_fee = payment_processing_fee_cents(
+        charge_cents=pre_fee_total_cents + fx_cents,
+        currency=settlement_currency,
+        method=method,
+        international_card=buyer_international,
+    )
+    total_cents = pre_fee_total_cents + fx_cents + processing_cents
 
     credit_cents = 0
     gift_card = None
@@ -620,6 +682,10 @@ def build_checkout(body, user_id):
         "tax_breakdown": tax_breakdown,
         "tax_label": tax_config["label"],
         "tax_rate": tax_config["percent"],
+        "fx_cents": fx_cents,
+        "fx_fee": fx_fee,
+        "processing_fee_cents": processing_cents,
+        "processing_fee": processing_fee,
     }
 
 
@@ -1243,7 +1309,21 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             allocated, fulfillment_method
         )
         tax_cents, tax_breakdown, tax_config = commerce.calculate_tax(merchandise_cents)
-        total_cents = merchandise_cents + shipping_cents + tax_cents
+        pre_fee_total_cents = merchandise_cents + shipping_cents + tax_cents
+        fx_cents = 0
+        fx_fees = []
+        for l in allocated:
+            c, fee = fx_fee_cents(amount_cents=l["line_net_cents"], from_currency=l["item"].get("currency") or DEFAULT_CURRENCY, to_currency=currency)
+            fx_cents += c
+            if fee:
+                fx_fees.append({**fee, "itemId": l["item"]["id"]})
+        processing_cents, processing_fee = payment_processing_fee_cents(
+            charge_cents=pre_fee_total_cents + fx_cents,
+            currency=currency,
+            method=method,
+            international_card=bool(body.get("internationalCard")),
+        )
+        total_cents = pre_fee_total_cents + fx_cents + processing_cents
 
         calc = calculate_credit(user["id"], gift_card_code, total_cents)
         credit_cents = calc["credit_cents"]
@@ -1612,7 +1692,8 @@ def finalize_completed(txn):
     log_payment_event(txn["id"], txn["buyer_id"], "escrow_released", "Payment released to seller", "info")
 
     amount_cents = round(convert(txn["amount"], txn.get("currency") or DEFAULT_CURRENCY, DEFAULT_CURRENCY) * 100)
-    fee_cents = round(amount_cents * get_fee_rate_for_seller(txn["seller_id"]))
+    item = db.get("SELECT category FROM items WHERE id = ?", (txn["item_id"],)) or {}
+    fee_cents = round(amount_cents * get_fee_rate_for_seller(txn["seller_id"], item))
     net_cents = amount_cents - fee_cents
     db.run("UPDATE transactions SET fee_amount = ?, net_amount = ? WHERE id = ?", (fee_cents / 100, net_cents / 100, txn["id"]))
 
@@ -1724,7 +1805,8 @@ def refund_txn(txn, opts=None):
             w = db.get("SELECT * FROM wallets WHERE user_id = ?", (txn["seller_id"],))
             if w and (w["lifetime_cents"] > 0 or w["available_cents"] > 0):
                 amount_cents = round(convert(txn["amount"], currency, "NGN") * 100)
-                fee_cents = round(amount_cents * get_fee_rate_for_seller(txn["seller_id"]))
+                item = db.get("SELECT category FROM items WHERE id = ?", (txn["item_id"],)) or {}
+                fee_cents = round(amount_cents * get_fee_rate_for_seller(txn["seller_id"], item))
                 net_cents = amount_cents - fee_cents
                 available = max(0, w["available_cents"] - net_cents)
                 lifetime = max(0, w["lifetime_cents"] - net_cents)
