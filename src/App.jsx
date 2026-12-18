@@ -391,7 +391,7 @@ function AppContent() {
       )}
 
       <OfflineIndicator />
-      <SupportChat />
+      {activeTab !== 'payments' && <SupportChat />}
 
       <main className="main-content">
         <div className="page-transition-wrapper" key={activeTab}>
