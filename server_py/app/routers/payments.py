@@ -644,29 +644,31 @@ def build_checkout(body, user_id):
     fx_cents, fx_fee = fx_fee_cents(
         amount_cents=merchandise_cents, from_currency=item_currency, to_currency=settlement_currency
     )
-    buyer_international = bool(body.get("internationalCard"))
-    processing_cents, processing_fee = payment_processing_fee_cents(
-        charge_cents=pre_fee_total_cents + fx_cents,
-        currency=settlement_currency,
-        method=method,
-        international_card=buyer_international,
-    )
-    total_cents = pre_fee_total_cents + fx_cents + processing_cents
+    base_total_cents = pre_fee_total_cents + fx_cents
 
     credit_cents = 0
     gift_card = None
     if wants_credit:
-        calc = calculate_credit(user_id, gift_card_code, total_cents)
+        calc = calculate_credit(user_id, gift_card_code, base_total_cents)
         credit_cents = calc["credit_cents"]
         gift_card = calc["gift_card"]
 
-    if raw_method in ("credit", "gift_card") and credit_cents < total_cents:
+    if raw_method in ("credit", "gift_card") and credit_cents < base_total_cents:
         raise HTTPException(
             status_code=402,
-            detail={"error": "Insufficient store credit", "creditCents": credit_cents, "amountCents": total_cents},
+            detail={"error": "Insufficient store credit", "creditCents": credit_cents, "amountCents": base_total_cents},
         )
 
-    charge_cents = total_cents - credit_cents
+    gateway_charge_cents = base_total_cents - credit_cents
+    buyer_international = bool(body.get("internationalCard"))
+    processing_cents, processing_fee = payment_processing_fee_cents(
+        charge_cents=gateway_charge_cents,
+        currency=settlement_currency,
+        method=method,
+        international_card=buyer_international,
+    )
+    total_cents = base_total_cents + processing_cents
+    charge_cents = gateway_charge_cents + processing_cents
     return {
         "item": item, "amount": amount, "amount_cents": total_cents,
         "merchandise_cents": merchandise_cents, "shipping_cents": shipping_cents,
@@ -1317,18 +1319,20 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             fx_cents += c
             if fee:
                 fx_fees.append({**fee, "itemId": l["item"]["id"]})
+        base_total_cents = pre_fee_total_cents + fx_cents
+
+        calc = calculate_credit(user["id"], gift_card_code, base_total_cents)
+        credit_cents = calc["credit_cents"]
+        gift_card = calc["gift_card"]
+        gateway_charge_cents = base_total_cents - credit_cents
         processing_cents, processing_fee = payment_processing_fee_cents(
-            charge_cents=pre_fee_total_cents + fx_cents,
+            charge_cents=gateway_charge_cents,
             currency=currency,
             method=method,
             international_card=bool(body.get("internationalCard")),
         )
-        total_cents = pre_fee_total_cents + fx_cents + processing_cents
-
-        calc = calculate_credit(user["id"], gift_card_code, total_cents)
-        credit_cents = calc["credit_cents"]
-        gift_card = calc["gift_card"]
-        charge_cents = total_cents - credit_cents
+        total_cents = base_total_cents + processing_cents
+        charge_cents = gateway_charge_cents + processing_cents
         remaining_credit = credit_cents
         for l in allocated:
             use = min(remaining_credit, l["line_net_cents"])
@@ -1341,11 +1345,11 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
                 remaining_credit -= min(remaining_credit, amount)
             if remaining_credit > 0 and allocated:
                 allocated[-1]["line_credit_cents"] += remaining_credit
-        if method in ("credit", "gift_card") and credit_cents < total_cents:
+        if method in ("credit", "gift_card") and credit_cents < base_total_cents:
             raise HTTPException(
                 status_code=402,
                 detail={"error": "Insufficient store credit",
-                        "creditCents": credit_cents, "amountCents": total_cents},
+                        "creditCents": credit_cents, "amountCents": base_total_cents},
             )
 
         txn_ids = [str(uuid.uuid4()) for _ in allocated]
