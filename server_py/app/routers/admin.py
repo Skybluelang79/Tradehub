@@ -1063,6 +1063,10 @@ def update_platform_settings(body: dict = Body(...), admin: dict = Depends(requi
         "support_email",
         "maintenance_mode",
         "platform_fee_percent",
+        "gift_card_fee_percent_basic",
+        "gift_card_fee_percent_premium",
+        "international_card_fee_percent",
+        "fx_spread_percent",
         "tax_percent",
         "tax_label",
         "tax_inclusive",
@@ -1081,10 +1085,17 @@ def update_platform_settings(body: dict = Body(...), admin: dict = Depends(requi
     updated = []
     for key in allowed:
         if key in body and body[key] is not None:
-            db.run(
-                "UPDATE platform_settings SET value = ?, updated_at = datetime('now') WHERE key = ?",
-                (str(body[key]), key),
-            )
+            existing = db.get("SELECT key FROM platform_settings WHERE key = ?", (key,))
+            if existing:
+                db.run(
+                    "UPDATE platform_settings SET value = ?, updated_at = datetime('now') WHERE key = ?",
+                    (str(body[key]), key),
+                )
+            else:
+                db.run(
+                    "INSERT INTO platform_settings (key, value) VALUES (?, ?)",
+                    (key, str(body[key])),
+                )
             updated.append(key)
 
     api_key = str(body.get("ai_api_key") or "").strip()

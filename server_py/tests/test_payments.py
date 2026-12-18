@@ -136,6 +136,11 @@ def test_create_intent_credit_only_and_in_progress():
     assert body["status"] == "pending"
     assert body["creditCents"] == 500000
     assert body["amountCents"] == 500000
+    assert body["merchandiseCents"] == 500000
+    assert body["shippingCents"] == 0
+    assert body["taxCents"] == 0
+    assert body["fxCents"] == 0
+    assert body["processingFeeCents"] == 0
     txn = db.get("SELECT * FROM transactions WHERE id = ?", (body["transactionId"],))
     assert txn["status"] == "pending"
     assert txn["method"] == "credit"
@@ -168,6 +173,43 @@ def test_create_intent_demo_card_reserves_item():
 
     sold = client.post("/api/payments/create-intent", json={"itemId": item["id"], "method": "card"}, headers=auth(BUYER_TOKEN))
     assert sold.status_code == 200, sold.text
+
+
+def test_create_intent_international_card_surcharge():
+    key = "international_card_fee_percent"
+    original = db.get("SELECT value FROM platform_settings WHERE key = ?", (key,))
+    try:
+        db.run("INSERT OR REPLACE INTO platform_settings (key, value) VALUES (?, ?)", (key, "5"))
+        item = make_item(SELLER_TOKEN, price=5000)
+        res = client.post(
+            "/api/payments/create-intent",
+            json={"itemId": item["id"], "method": "card", "internationalCard": True},
+            headers=auth(BUYER_TOKEN),
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["merchandiseCents"] == 500000
+        assert body["processingFeeCents"] == 25000
+        assert body["amountCents"] == 525000
+    finally:
+        if original:
+            db.run("UPDATE platform_settings SET value = ? WHERE key = ?", (original["value"], key))
+        else:
+            db.run("DELETE FROM platform_settings WHERE key = ?", (key,))
+
+
+def test_gift_card_fee_rate_uses_configured_tier():
+    key = "gift_card_fee_percent_basic"
+    original = db.get("SELECT value FROM platform_settings WHERE key = ?", (key,))
+    try:
+        db.run("INSERT OR REPLACE INTO platform_settings (key, value) VALUES (?, ?)", (key, "2"))
+        rate = payments_router.get_fee_rate_for_seller("free-plan-seller", {"category": "Gift cards"})
+        assert rate == pytest.approx(0.02)
+    finally:
+        if original:
+            db.run("UPDATE platform_settings SET value = ? WHERE key = ?", (original["value"], key))
+        else:
+            db.run("DELETE FROM platform_settings WHERE key = ?", (key,))
 
 
 def test_saved_card_requires_paystack():
@@ -220,6 +262,11 @@ def test_cart_checkout_demo():
     assert len(body["transactionIds"]) == 2
     assert body["totalCents"] == 500000
     assert body["creditCents"] == 100000
+    assert body["merchandiseCents"] == 500000
+    assert body["shippingCents"] == 0
+    assert body["taxCents"] == 0
+    assert body["fxCents"] == 0
+    assert body["processingFeeCents"] == 0
     assert body["count"] == 2
     for tid in body["transactionIds"]:
         txn = db.get("SELECT * FROM transactions WHERE id = ?", (tid,))

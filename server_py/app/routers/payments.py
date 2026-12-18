@@ -958,6 +958,8 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 "transactionId": txn_id, "orderId": order_id, "status": "pending", "method": "credit", "paid": True,
                 "amountCents": b["amount_cents"], "creditCents": b["credit_cents"],
                 "promo": b["promo_info"], "currency": b["currency"],
+                "fxCents": b["fx_cents"], "processingFeeCents": b["processing_fee_cents"],
+                "shippingCents": b["shipping_cents"], "taxCents": b["tax_cents"], "merchandiseCents": b["merchandise_cents"],
             }
 
         if body.get("paymentMethodId"):
@@ -1026,6 +1028,8 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 "paid": True, "transactionId": txn_id, "orderId": order_id, "status": "pending", "method": "saved_card",
                 "amountCents": b["amount_cents"], "chargeCents": b["charge_cents"],
                 "creditCents": b["credit_cents"], "promo": b["promo_info"], "currency": b["currency"],
+                "fxCents": b["fx_cents"], "processingFeeCents": b["processing_fee_cents"],
+                "shippingCents": b["shipping_cents"], "taxCents": b["tax_cents"], "merchandiseCents": b["merchandise_cents"],
             }
 
         if not is_paystack_configured():
@@ -1059,6 +1063,8 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 "demo": True, "transactionId": txn_id, "orderId": order_id, "status": "pending", "paid": True,
                 "amountCents": b["amount_cents"], "creditCents": b["credit_cents"],
                 "promo": b["promo_info"], "currency": b["currency"],
+                "fxCents": b["fx_cents"], "processingFeeCents": b["processing_fee_cents"],
+                "shippingCents": b["shipping_cents"], "taxCents": b["tax_cents"], "merchandiseCents": b["merchandise_cents"],
             }
 
         if method == "bank_transfer":
@@ -1105,6 +1111,8 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 "amountCents": b["amount_cents"], "chargeCents": b["charge_cents"],
                 "creditCents": b["credit_cents"], "currency": b["currency"],
                 "promo": b["promo_info"], "bankTransfer": public_bank_transfer(txn),
+                "fxCents": b["fx_cents"], "processingFeeCents": b["processing_fee_cents"],
+                "shippingCents": b["shipping_cents"], "taxCents": b["tax_cents"], "merchandiseCents": b["merchandise_cents"],
             }
 
         channels = channels_for_method(method)
@@ -1150,6 +1158,8 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
             "publicKey": PAYSTACK_PUBLIC_KEY, "status": "awaiting_payment", "method": method, "channels": channels,
             "amountCents": b["amount_cents"], "chargeCents": b["charge_cents"],
             "creditCents": b["credit_cents"], "currency": b["currency"], "promo": b["promo_info"],
+            "fxCents": b["fx_cents"], "processingFeeCents": b["processing_fee_cents"],
+            "shippingCents": b["shipping_cents"], "taxCents": b["tax_cents"], "merchandiseCents": b["merchandise_cents"],
         }
     except PaystackError as err:
         raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
@@ -1378,7 +1388,9 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
                 db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             return {"paid": True, "status": "pending", "method": "credit", "transactionIds": txn_ids,
                     "orderId": order_id, "totalCents": total_cents, "creditCents": credit_cents,
-                    "count": len(allocated), "promo": promo_info, "currency": currency}
+                    "count": len(allocated), "promo": promo_info, "currency": currency,
+                    "fxCents": fx_cents, "processingFeeCents": processing_cents,
+                    "shippingCents": shipping_cents, "taxCents": tax_cents, "merchandiseCents": merchandise_cents}
 
         if body.get("paymentMethodId"):
             saved_method = db.get(
@@ -1433,7 +1445,8 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             return {"paid": True, "status": "pending", "method": "saved_card", "transactionIds": txn_ids,
                     "orderId": order_id, "totalCents": total_cents, "chargeCents": charge_cents,
                     "creditCents": credit_cents, "count": len(allocated), "promo": promo_info,
-                    "currency": currency}
+                    "currency": currency, "fxCents": fx_cents, "processingFeeCents": processing_cents,
+                    "shippingCents": shipping_cents, "taxCents": tax_cents, "merchandiseCents": merchandise_cents}
 
         if not is_paystack_configured():
             if not ALLOW_DEMO_PAYMENTS:
@@ -1455,7 +1468,9 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
                 db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             return {"demo": True, "paid": True, "status": "pending", "transactionIds": txn_ids,
                     "orderId": order_id, "totalCents": total_cents, "creditCents": credit_cents,
-                    "count": len(allocated), "promo": promo_info, "currency": currency}
+                    "count": len(allocated), "promo": promo_info, "currency": currency,
+                    "fxCents": fx_cents, "processingFeeCents": processing_cents,
+                    "shippingCents": shipping_cents, "taxCents": tax_cents, "merchandiseCents": merchandise_cents}
 
         if method == "bank_transfer":
             try:
@@ -1489,7 +1504,9 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
                     "status": "awaiting_payment", "method": method,
                     "totalCents": total_cents, "chargeCents": charge_cents,
                     "creditCents": credit_cents, "count": len(allocated), "promo": promo_info,
-                    "currency": currency, "bankTransfer": public_bank_transfer(txn)}
+                    "currency": currency, "bankTransfer": public_bank_transfer(txn),
+                    "fxCents": fx_cents, "processingFeeCents": processing_cents,
+                    "shippingCents": shipping_cents, "taxCents": tax_cents, "merchandiseCents": merchandise_cents}
 
         channels = channels_for_method(method)
         try:
@@ -1523,6 +1540,8 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             "publicKey": PAYSTACK_PUBLIC_KEY, "status": "awaiting_payment", "method": method, "channels": channels,
             "totalCents": total_cents, "chargeCents": charge_cents, "creditCents": credit_cents,
             "count": len(allocated), "promo": promo_info, "currency": currency,
+            "fxCents": fx_cents, "processingFeeCents": processing_cents,
+            "shippingCents": shipping_cents, "taxCents": tax_cents, "merchandiseCents": merchandise_cents,
         }
     except PaystackError as err:
         raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})

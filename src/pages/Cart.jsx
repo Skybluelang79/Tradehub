@@ -16,12 +16,14 @@ export default function Cart({ onClose }) {
   const { addToast } = useToast();
 
   const [method, setMethod] = useState('card');
+  const [internationalCard, setInternationalCard] = useState(false);
   const [availableMethods, setAvailableMethods] = useState(null);
   const [promoCode, setPromoCode] = useState('');
   const [giftCode, setGiftCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
+  const [checkoutBreakdown, setCheckoutBreakdown] = useState(null);
   const [bankIntent, setBankIntent] = useState(null);
   const [savedMethods, setSavedMethods] = useState([]);
   const [useSavedCard, setUseSavedCard] = useState(false);
@@ -96,17 +98,30 @@ export default function Cart({ onClose }) {
     setBusy(true);
     setError('');
     setSuccess(false);
+    setCheckoutBreakdown(null);
     setBankIntent(null);
     try {
       const payload = {
         method: method === 'gift_card' ? 'card' : method,
         shippingAddressId,
+        internationalCard,
       };
       if (useSavedCard && defaultCard) payload.paymentMethodId = defaultCard.id;
       if (method === 'gift_card' && giftCode.trim()) payload.giftCardCode = giftCode.trim();
       if (promoCode.trim()) payload.promoCode = promoCode.trim();
 
       const res = await api.payments.cart.checkout(payload);
+      setCheckoutBreakdown({
+        merchandiseCents: res.merchandiseCents ?? subtotalCents,
+        shippingCents: res.shippingCents ?? 0,
+        taxCents: res.taxCents ?? 0,
+        fxCents: res.fxCents ?? 0,
+        processingFeeCents: res.processingFeeCents ?? 0,
+        creditCents: res.creditCents ?? 0,
+        totalCents: res.totalCents ?? res.amountCents ?? subtotalCents,
+        chargeCents: res.chargeCents ?? Math.max(0, (res.totalCents ?? res.amountCents ?? subtotalCents) - (res.creditCents ?? 0)),
+        currency: res.currency || 'NGN',
+      });
 
       if (res.paid || res.demo) {
         setCompletedOrderId(res.orderId || '');
@@ -179,6 +194,8 @@ export default function Cart({ onClose }) {
     }
   };
 
+  const formatBreakdownCents = (cents) => formatPrice((cents || 0) / 100, checkoutBreakdown?.currency);
+
   return (
     <div className="cart-page">
       <Header
@@ -203,6 +220,17 @@ export default function Cart({ onClose }) {
             <p>Your payment is being processed and will be held in escrow until you confirm receipt.</p>
             {completedOrderId && (
               <p className="cart-order-ref">Order #{completedOrderId.slice(0, 8).toUpperCase()}</p>
+            )}
+            {checkoutBreakdown && (
+              <div className="cart-fee-breakdown">
+                <div className="cart-fee-breakdown-row"><span>Merchandise</span><span>{formatBreakdownCents(checkoutBreakdown.merchandiseCents)}</span></div>
+                <div className="cart-fee-breakdown-row"><span>Shipping</span><span>{formatBreakdownCents(checkoutBreakdown.shippingCents)}</span></div>
+                <div className="cart-fee-breakdown-row"><span>Tax</span><span>{formatBreakdownCents(checkoutBreakdown.taxCents)}</span></div>
+                <div className="cart-fee-breakdown-row"><span>FX spread</span><span>{formatBreakdownCents(checkoutBreakdown.fxCents)}</span></div>
+                <div className="cart-fee-breakdown-row"><span>Processing fee</span><span>{formatBreakdownCents(checkoutBreakdown.processingFeeCents)}</span></div>
+                <div className="cart-fee-breakdown-row"><span>Store credit</span><span>-{formatBreakdownCents(checkoutBreakdown.creditCents)}</span></div>
+                <div className="cart-fee-breakdown-row cart-fee-breakdown-total"><span>Charged</span><span>{formatBreakdownCents(checkoutBreakdown.chargeCents)}</span></div>
+              </div>
             )}
             <div className="cart-success-actions">
               <button className="cart-btn-primary" onClick={() => { if (onClose) onClose(); setActiveTab('home'); }}>Continue Browsing</button>
@@ -279,6 +307,9 @@ export default function Cart({ onClose }) {
                 <span>Subtotal</span>
                 <span>{formatPrice(subtotalCents / 100)}</span>
               </div>
+              <p className="cart-escrow-note" style={{ marginTop: 0 }}>
+                Final total may include shipping, tax, FX spread, or international card surcharge where applicable.
+              </p>
 
               <ShippingAddressSelect
                 value={shippingAddressId}
@@ -313,6 +344,18 @@ export default function Cart({ onClose }) {
                     </button>
                   ))}
                 </div>
+              )}
+
+              {method === 'card' && (
+                <label className="saved-card-opt">
+                  <input
+                    type="checkbox"
+                    checked={internationalCard}
+                    onChange={(e) => setInternationalCard(e.target.checked)}
+                  />
+                  Paying with an international card
+                  <span className="cart-escrow-note">A processing surcharge may apply.</span>
+                </label>
               )}
 
               {method === 'card' && defaultCard && (
