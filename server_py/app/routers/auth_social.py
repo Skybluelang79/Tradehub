@@ -3,6 +3,7 @@ import os
 import uuid
 
 import httpx
+import jwt
 from fastapi import APIRouter, Body, HTTPException
 
 from .. import db, security, two_factor
@@ -12,6 +13,46 @@ logger = logging.getLogger("tradehub")
 router = APIRouter()
 
 PROFILE_SELECT = "id, name, username, email, avatar, bio, phone, verified, rating, review_count, created_at"
+FIREBASE_PROVIDERS = ("google", "facebook", "apple", "github", "x", "microsoft", "firebase")
+FIREBASE_JWKS_URL = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"
+_firebase_jwk_client = None
+
+
+def _firebase_profile(token: str) -> dict:
+    global _firebase_jwk_client
+    project_id = os.environ.get("FIREBASE_PROJECT_ID", "")
+    if not project_id:
+        raise HTTPException(status_code=503, detail={"error": "Firebase login is not configured"})
+
+    try:
+        if _firebase_jwk_client is None:
+            _firebase_jwk_client = jwt.PyJWKClient(FIREBASE_JWKS_URL)
+        signing_key = _firebase_jwk_client.get_signing_key_from_jwt(token)
+        claims = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["RS256"],
+            audience=project_id,
+            issuer=f"https://securetoken.google.com/{project_id}",
+            options={"require": ["exp", "iat", "aud", "iss", "sub"]},
+        )
+    except Exception:
+        raise HTTPException(status_code=401, detail={"error": "Invalid Firebase token"})
+
+    email = str(claims.get("email") or "").lower()
+    if not email:
+        raise HTTPException(status_code=401, detail={"error": "Firebase account has no email"})
+    if claims.get("email_verified") is False:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Your email is not verified with the social provider"},
+        )
+    return {
+        "email": email,
+        "name": claims.get("name") or email.split("@")[0],
+        "avatar": claims.get("picture") or "",
+        "verified": 1,
+    }
 
 
 def _provider_profile(provider: str, token: str) -> dict:
@@ -99,13 +140,18 @@ def _ensure_subscription(user_id: str) -> None:
 def social_login(body: dict = Body(...)):
     provider = (body.get("provider") or "").lower()
     token = body.get("token")
+    via = str(body.get("via") or body.get("mode") or "").lower()
 
     if not token:
         raise HTTPException(status_code=400, detail={"error": "Token required"})
-    if provider not in ("google", "facebook"):
-        raise HTTPException(status_code=400, detail={"error": "Unsupported provider"})
-
-    profile = _provider_profile(provider, token)
+    if via == "firebase":
+        if provider not in FIREBASE_PROVIDERS:
+            raise HTTPException(status_code=400, detail={"error": "Unsupported provider"})
+        profile = _firebase_profile(token)
+    else:
+        if provider not in ("google", "facebook"):
+            raise HTTPException(status_code=400, detail={"error": "Unsupported provider"})
+        profile = _provider_profile(provider, token)
     if not profile["email"]:
         raise HTTPException(status_code=401, detail={"error": "Email is required from social provider"})
     if not profile.get("verified"):

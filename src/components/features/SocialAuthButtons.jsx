@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { OAuthProvider, signInWithPopup } from 'firebase/auth';
+import { auth as firebaseAuth, isFirebaseConfigured } from '../../config/firebase';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../ui/Toast';
 import './SocialAuthButtons.css';
@@ -69,6 +71,15 @@ const PLATFORMS = [
   { id: 'microsoft', name: 'Microsoft', icon: MicrosoftIcon },
 ];
 
+const FIREBASE_PROVIDER_IDS = {
+  google: 'google.com',
+  facebook: 'facebook.com',
+  apple: 'apple.com',
+  github: 'github.com',
+  x: 'twitter.com',
+  microsoft: 'microsoft.com',
+};
+
 export default function SocialAuthButtons({ onClose, onTwoFactorRequired, onEnrollRequired }) {
   const { socialLogin } = useAuth();
   const { addToast } = useToast();
@@ -77,9 +88,10 @@ export default function SocialAuthButtons({ onClose, onTwoFactorRequired, onEnro
 
   const googleClientId = import.meta.env.VITE_GOOGLE_CLIENT_ID;
   const facebookAppId = import.meta.env.VITE_FACEBOOK_APP_ID;
+  const firebaseEnabled = isFirebaseConfigured();
 
-  const finishSocial = async (provider, token) => {
-    const result = await socialLogin(provider, token);
+  const finishSocial = async (provider, token, options = {}) => {
+    const result = await socialLogin(provider, token, options);
     setBusy(null);
     if (result.success) {
       addToast('Welcome to TradeHub!', 'success');
@@ -144,20 +156,44 @@ export default function SocialAuthButtons({ onClose, onTwoFactorRequired, onEnro
     }
   };
 
+  const handleFirebase = async (platform) => {
+    if (busy || !firebaseAuth) return;
+    setBusy(platform.id);
+    try {
+      const provider = new OAuthProvider(FIREBASE_PROVIDER_IDS[platform.id]);
+      if (platform.id === 'google' || platform.id === 'microsoft') {
+        provider.setCustomParameters({ prompt: 'select_account' });
+      }
+      const result = await signInWithPopup(firebaseAuth, provider);
+      const token = await result.user.getIdToken();
+      await finishSocial(platform.id, token, { via: 'firebase' });
+    } catch (err) {
+      setBusy(null);
+      if (err?.code === 'auth/popup-closed-by-user') return;
+      addToast(err?.message || `Could not load ${platform.name} sign-in`, 'error');
+    }
+  };
+
   const handleSelect = (platform) => {
     setShowOptions(false);
+    if (firebaseEnabled) {
+      handleFirebase(platform);
+      return;
+    }
     if (platform.id === 'google') handleGoogle();
     else if (platform.id === 'facebook') handleFacebook();
     else addToast(`${platform.name} login is not configured yet`, 'error');
   };
 
-  // Only offer a provider whose client credential is actually present, since
-  // otherwise the button can only ever fail. Google/Facebook tokens are
-  // validated server-side, so this does not depend on the optional Firebase
-  // project (which is only needed for push/auth/storage).
   const providers = [];
-  if (googleClientId) providers.push({ id: 'google', name: 'Google', icon: GoogleIcon, onClick: handleGoogle });
-  if (facebookAppId) providers.push({ id: 'facebook', name: 'Facebook', icon: FacebookIcon, onClick: handleFacebook });
+  if (firebaseEnabled) {
+    PLATFORMS.filter((platform) => platform.quick).forEach((platform) => {
+      providers.push({ ...platform, onClick: () => handleFirebase(platform) });
+    });
+  } else {
+    if (googleClientId) providers.push({ id: 'google', name: 'Google', icon: GoogleIcon, onClick: handleGoogle });
+    if (facebookAppId) providers.push({ id: 'facebook', name: 'Facebook', icon: FacebookIcon, onClick: handleFacebook });
+  }
 
   if (providers.length === 0) return null;
 
@@ -186,17 +222,19 @@ export default function SocialAuthButtons({ onClose, onTwoFactorRequired, onEnro
         })}
       </div>
 
-      <button
-        type="button"
-        className="social-more-btn"
-        onClick={() => setShowOptions((v) => !v)}
-        disabled={!!busy}
-      >
-        <span className={`social-more-caret ${showOptions ? 'open' : ''}`} />
-        More options
-      </button>
+      {firebaseEnabled && (
+        <button
+          type="button"
+          className="social-more-btn"
+          onClick={() => setShowOptions((v) => !v)}
+          disabled={!!busy}
+        >
+          <span className={`social-more-caret ${showOptions ? 'open' : ''}`} />
+          More options
+        </button>
+      )}
 
-      {showOptions && (
+      {firebaseEnabled && showOptions && (
         <div className="social-options-panel">
           {PLATFORMS.map((platform) => {
             const PlatformIcon = platform.icon;

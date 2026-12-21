@@ -223,11 +223,11 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
-  const socialLogin = useCallback(async (provider, token) => {
+  const socialLogin = useCallback(async (provider, token, options = {}) => {
     setIsLoading(true);
     setError(null);
     try {
-      const data = await api.auth.social({ provider, token });
+      const data = await api.auth.social({ provider, token, ...options });
       if (data?.twoFactorRequired && data?.challengeToken) {
         return { success: false, twoFactorRequired: true, challengeToken: data.challengeToken };
       }
