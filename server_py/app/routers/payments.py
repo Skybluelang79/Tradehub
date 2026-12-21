@@ -2811,8 +2811,13 @@ def seller_analytics(user: dict = Depends(require_user)):
     )
     sales = db.all(
         """
-        SELECT t.*, u.name AS buyer_name FROM transactions t
+        SELECT t.*, u.name AS buyer_name, o.fulfillment_method,
+          (SELECT s.status FROM shipments s
+           WHERE s.order_id = o.id AND s.seller_id = t.seller_id
+           ORDER BY s.created_at DESC LIMIT 1) AS shipment_status
+        FROM transactions t
         LEFT JOIN users u ON u.id = t.buyer_id
+        LEFT JOIN orders o ON o.id = t.order_id
         WHERE t.seller_id = ? AND t.status = 'completed'
         ORDER BY t.completed_at DESC LIMIT 20
         """,
@@ -2825,6 +2830,33 @@ def seller_analytics(user: dict = Depends(require_user)):
           COALESCE(SUM(CASE WHEN status IN ('pending','awaiting_payment') THEN net_amount ELSE 0 END), 0) AS pending,
           COUNT(CASE WHEN status = 'completed' THEN 1 END) AS sold
         FROM transactions WHERE seller_id = ?
+        """,
+        (uid,),
+    )
+    fulfillment = db.get(
+        """
+        SELECT
+          COUNT(DISTINCT CASE WHEN oi.status IN ('pending', 'processing') THEN o.id END) AS to_ship,
+          COUNT(DISTINCT CASE WHEN s.status = 'shipped' THEN s.id END) AS shipped,
+          COUNT(DISTINCT CASE WHEN s.status = 'in_transit' THEN s.id END) AS in_transit,
+          COUNT(DISTINCT CASE WHEN s.status = 'delivered' THEN s.id END) AS delivered,
+          COUNT(DISTINCT CASE WHEN o.fulfillment_method = 'pickup' THEN o.id END) AS pickup,
+          COUNT(DISTINCT CASE WHEN o.fulfillment_method = 'shipping' THEN o.id END) AS shipping
+        FROM order_items oi
+        JOIN orders o ON o.id = oi.order_id
+        LEFT JOIN shipments s ON s.order_id = o.id AND s.seller_id = oi.seller_id
+        WHERE oi.seller_id = ?
+        """,
+        (uid,),
+    ) or {}
+    revenue_by_day = db.all(
+        """
+        SELECT date(completed_at) AS day,
+          COALESCE(SUM(net_amount), 0) AS revenue, COUNT(*) AS sales
+        FROM transactions
+        WHERE seller_id = ? AND status = 'completed' AND completed_at IS NOT NULL
+        GROUP BY date(completed_at)
+        ORDER BY day DESC LIMIT 14
         """,
         (uid,),
     )
@@ -2845,6 +2877,15 @@ def seller_analytics(user: dict = Depends(require_user)):
             "completed": revenue_totals["completed"] if revenue_totals else 0,
             "pending": revenue_totals["pending"] if revenue_totals else 0,
             "sold": revenue_totals["sold"] if revenue_totals else 0,
+            "byDay": revenue_by_day,
+        },
+        "fulfillment": {
+            "toShip": fulfillment.get("to_ship") or 0,
+            "shipped": fulfillment.get("shipped") or 0,
+            "inTransit": fulfillment.get("in_transit") or 0,
+            "delivered": fulfillment.get("delivered") or 0,
+            "pickup": fulfillment.get("pickup") or 0,
+            "shipping": fulfillment.get("shipping") or 0,
         },
         "sales": sales,
     }

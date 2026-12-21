@@ -20,6 +20,11 @@ const STATUS_LABELS = {
   partially_refunded: 'Partially refunded',
 };
 
+const FULFILLMENT_LABELS = {
+  shipping: 'Shipping',
+  pickup: 'Local pickup',
+};
+
 const ROLE_TABS = [
   { id: 'all', label: 'All orders' },
   { id: 'buyer', label: 'Buying' },
@@ -62,6 +67,7 @@ function OrderCard({ order, onOpen }) {
         </div>
         <div className="order-card-meta">
           <span>#{shortId(order.id)}</span>
+          <span>{FULFILLMENT_LABELS[order.fulfillment_method] || titleCase(order.fulfillment_method || 'shipping')}</span>
           <span>{order.unit_count || order.item_count || 0} item{(order.unit_count || order.item_count) === 1 ? '' : 's'}</span>
           <span>{formatDate(order.created_at)}</span>
         </div>
@@ -116,7 +122,7 @@ export default function OrdersPanel({ limit }) {
       setDetail(order);
       const myShipment = (order.shipments || []).find((s) => s.seller_id === user?.id);
       setShipForm({
-        carrier: myShipment?.carrier || '',
+        carrier: myShipment?.carrier || (order.fulfillment_method === 'pickup' ? 'Pickup' : ''),
         service: myShipment?.service || '',
         trackingNumber: myShipment?.tracking_number || '',
         trackingUrl: myShipment?.tracking_url || '',
@@ -136,7 +142,7 @@ export default function OrdersPanel({ limit }) {
       const res = await api.orders.ship(detail.id, shipForm);
       setDetail(res.order);
       await loadOrders(role);
-      addToast('Shipment saved. The buyer has been notified.', 'success');
+      addToast('Fulfillment saved. The buyer has been notified.', 'success');
     } catch (err) {
       addToast(err.message || 'Could not save shipment', 'error');
     } finally {
@@ -151,7 +157,7 @@ export default function OrdersPanel({ limit }) {
       const res = await api.orders.updateShipment(detail.id, shipmentId, { status });
       setDetail(res.order);
       await loadOrders(role);
-      addToast(`Shipment marked ${titleCase(status)}.`, 'success');
+      addToast(`Fulfillment marked ${titleCase(status)}.`, 'success');
     } catch (err) {
       addToast(err.message || 'Could not update shipment', 'error');
     } finally {
@@ -166,7 +172,7 @@ export default function OrdersPanel({ limit }) {
       const res = await api.orders.confirmDelivery(detail.id);
       setDetail(res.order);
       await loadOrders(role);
-      addToast('Delivery confirmed and escrow released.', 'success');
+      addToast('Fulfillment confirmed and escrow released.', 'success');
     } catch (err) {
       addToast(err.message || 'Could not confirm delivery', 'error');
     } finally {
@@ -181,6 +187,7 @@ export default function OrdersPanel({ limit }) {
 
   const mySellerItems = detail?.items?.filter((item) => item.seller_id === user?.id) || [];
   const myShipment = detail?.shipments?.find((shipment) => shipment.seller_id === user?.id);
+  const isPickup = detail?.fulfillment_method === 'pickup';
   const canShip = detail
     && detail.viewer_role === 'seller'
     && mySellerItems.length > 0
@@ -254,6 +261,10 @@ export default function OrdersPanel({ limit }) {
                 <strong>{formatDate(detail.created_at)}</strong>
               </div>
               <div>
+                <span className="order-detail-label">Fulfillment</span>
+                <strong>{FULFILLMENT_LABELS[detail.fulfillment_method] || titleCase(detail.fulfillment_method || 'shipping')}</strong>
+              </div>
+              <div>
                 <span className="order-detail-label">Total</span>
                 <strong>{formatPrice((detail.total_cents || 0) / 100, detail.currency)}</strong>
               </div>
@@ -279,8 +290,10 @@ export default function OrdersPanel({ limit }) {
             </div>
 
             <div className="order-detail-section">
-              <h3>Shipping address</h3>
-              {detail.shipping_address?.line1 ? (
+              <h3>{isPickup ? 'Pickup details' : 'Shipping address'}</h3>
+              {isPickup ? (
+                <p className="orders-muted">This order is scheduled for local pickup. Arrange pickup details with the seller.</p>
+              ) : detail.shipping_address?.line1 ? (
                 <address className="order-address">
                   <strong>{detail.shipping_address.full_name}</strong>
                   <span>{detail.shipping_address.line1}{detail.shipping_address.line2 ? `, ${detail.shipping_address.line2}` : ''}</span>
@@ -293,9 +306,11 @@ export default function OrdersPanel({ limit }) {
             </div>
 
             <div className="order-detail-section">
-              <h3>Shipment</h3>
+              <h3>{isPickup ? 'Pickup status' : 'Shipment'}</h3>
               {(detail.shipments || []).length === 0 && (
-                <p className="orders-muted">The seller has not added tracking yet.</p>
+                <p className="orders-muted">
+                  {isPickup ? 'The seller has not marked this pickup as ready yet.' : 'The seller has not added tracking yet.'}
+                </p>
               )}
               {(detail.shipments || []).map((shipment) => (
                 <div key={shipment.id} className="order-shipment">
@@ -314,11 +329,11 @@ export default function OrdersPanel({ limit }) {
                     <div className="order-shipment-actions">
                       {shipment.status !== 'in_transit' && (
                         <button type="button" onClick={() => markShipment(shipment.id, 'in_transit')} disabled={shipmentBusy}>
-                          In transit
+                          {isPickup ? 'Mark in progress' : 'In transit'}
                         </button>
                       )}
                       <button type="button" onClick={() => markShipment(shipment.id, 'delivered')} disabled={shipmentBusy}>
-                        Mark delivered
+                        {isPickup ? 'Complete pickup' : 'Mark delivered'}
                       </button>
                     </div>
                   )}
@@ -328,45 +343,57 @@ export default function OrdersPanel({ limit }) {
 
             {canShip && (
               <form className="order-ship-form" onSubmit={submitShipment}>
-                <h3>{myShipment ? 'Update shipment' : 'Add shipment'}</h3>
+                <h3>
+                  {isPickup
+                    ? (myShipment ? 'Update pickup' : 'Mark pickup ready')
+                    : (myShipment ? 'Update shipment' : 'Add shipment')}
+                </h3>
                 <div className="order-ship-grid">
                   <label>
-                    <span>Carrier</span>
+                    <span>{isPickup ? 'Pickup location' : 'Carrier'}</span>
                     <input
                       value={shipForm.carrier}
                       onChange={(e) => setShipForm({ ...shipForm, carrier: e.target.value })}
-                      placeholder="DHL, GIG, UPS..."
-                      required
+                      placeholder={isPickup ? 'Shop address or meeting point' : 'DHL, GIG, UPS...'}
+                      required={!isPickup}
                     />
                   </label>
                   <label>
-                    <span>Service</span>
+                    <span>{isPickup ? 'Pickup notes' : 'Service'}</span>
                     <input
                       value={shipForm.service}
                       onChange={(e) => setShipForm({ ...shipForm, service: e.target.value })}
-                      placeholder="Express, standard..."
+                      placeholder={isPickup ? 'Opening hours, contact details...' : 'Express, standard...'}
                     />
                   </label>
-                  <label>
-                    <span>Tracking number</span>
-                    <input
-                      value={shipForm.trackingNumber}
-                      onChange={(e) => setShipForm({ ...shipForm, trackingNumber: e.target.value })}
-                      placeholder="Tracking number"
-                    />
-                  </label>
-                  <label>
-                    <span>Tracking URL</span>
-                    <input
-                      value={shipForm.trackingUrl}
-                      onChange={(e) => setShipForm({ ...shipForm, trackingUrl: e.target.value })}
-                      placeholder="https://..."
-                      type="url"
-                    />
-                  </label>
+                  {!isPickup && (
+                    <>
+                      <label>
+                        <span>Tracking number</span>
+                        <input
+                          value={shipForm.trackingNumber}
+                          onChange={(e) => setShipForm({ ...shipForm, trackingNumber: e.target.value })}
+                          placeholder="Tracking number"
+                        />
+                      </label>
+                      <label>
+                        <span>Tracking URL</span>
+                        <input
+                          value={shipForm.trackingUrl}
+                          onChange={(e) => setShipForm({ ...shipForm, trackingUrl: e.target.value })}
+                          placeholder="https://..."
+                          type="url"
+                        />
+                      </label>
+                    </>
+                  )}
                 </div>
                 <Button block type="submit" disabled={shipmentBusy}>
-                  {shipmentBusy ? 'Saving...' : myShipment ? 'Update shipment' : 'Mark as shipped'}
+                  {shipmentBusy
+                    ? 'Saving...'
+                    : isPickup
+                      ? (myShipment ? 'Update pickup' : 'Mark ready for pickup')
+                      : (myShipment ? 'Update shipment' : 'Mark as shipped')}
                 </Button>
               </form>
             )}
@@ -374,11 +401,15 @@ export default function OrdersPanel({ limit }) {
             {canConfirm && (
               <div className="order-confirm-box">
                 <div>
-                  <strong>Received your order?</strong>
-                  <p>Confirm delivery to release the escrow payment to the seller.</p>
+                  <strong>{isPickup ? 'Collected your order?' : 'Received your order?'}</strong>
+                  <p>
+                    {isPickup
+                      ? 'Confirm pickup to release the escrow payment to the seller.'
+                      : 'Confirm delivery to release the escrow payment to the seller.'}
+                  </p>
                 </div>
                 <Button onClick={confirmDelivery} disabled={detailBusy}>
-                  {detailBusy ? 'Confirming...' : 'Confirm delivery'}
+                  {detailBusy ? 'Confirming...' : isPickup ? 'Confirm pickup' : 'Confirm delivery'}
                 </Button>
               </div>
             )}

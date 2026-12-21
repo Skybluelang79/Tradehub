@@ -1189,6 +1189,58 @@ export default function Profile() {
                 </div>
               </div>
 
+              <div className="analytics-summary">
+                <h4 className="analytics-section-title">Fulfillment</h4>
+                <div className="analytics-grid">
+                  <div className="analytics-card">
+                    <ClockIcon size={20} />
+                    <span className="analytics-value">{sellerStats?.fulfillment?.toShip ?? 0}</span>
+                    <span className="analytics-label">To ship</span>
+                  </div>
+                  <div className="analytics-card">
+                    <ZapIcon size={20} />
+                    <span className="analytics-value">{sellerStats?.fulfillment?.shipped ?? 0}</span>
+                    <span className="analytics-label">Shipped</span>
+                  </div>
+                  <div className="analytics-card">
+                    <TrendingUpIcon size={20} />
+                    <span className="analytics-value">{sellerStats?.fulfillment?.inTransit ?? 0}</span>
+                    <span className="analytics-label">In transit</span>
+                  </div>
+                  <div className="analytics-card">
+                    <CheckIcon size={20} />
+                    <span className="analytics-value">{sellerStats?.fulfillment?.delivered ?? 0}</span>
+                    <span className="analytics-label">Delivered</span>
+                  </div>
+                  <div className="analytics-card">
+                    <MapPinIcon size={20} />
+                    <span className="analytics-value">{sellerStats?.fulfillment?.pickup ?? 0}</span>
+                    <span className="analytics-label">Pickup orders</span>
+                  </div>
+                </div>
+              </div>
+
+              {(sellerStats?.revenue?.byDay?.length > 0) && (
+                <div className="analytics-per-item">
+                  <h4 className="analytics-section-title">Revenue trend</h4>
+                  {sellerStats.revenue.byDay.slice(0, 7).map((day) => (
+                    <div key={day.day} className="analytics-row">
+                      <div className="analytics-row-info">
+                        <div>
+                          <div className="analytics-row-title">{formatDate(day.day)}</div>
+                          <div className="analytics-row-price">{day.sales || 0} sale{(day.sales || 0) === 1 ? '' : 's'}</div>
+                        </div>
+                      </div>
+                      <div className="analytics-row-stats">
+                        <div className="analytics-stat" title="Revenue">
+                          <span>{formatPrice(day.revenue || 0)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {(sellerStats?.perItem?.length > 0) && (
                 <div className="analytics-per-item">
                   <h4 className="analytics-section-title">Per Listing Breakdown</h4>
@@ -1233,7 +1285,39 @@ export default function Profile() {
                 </div>
               )}
 
-              {!sellerStats?.perItem?.length && userActiveItems.length === 0 && (
+              {(sellerStats?.sales?.length > 0) && (
+                <div className="analytics-per-item">
+                  <h4 className="analytics-section-title">Recent sales</h4>
+                  {(sellerStats.sales).slice(0, 8).map((sale) => (
+                    <div key={sale.id} className="analytics-row">
+                      <div className="analytics-row-info">
+                        <img src={sale.item_image || PLACEHOLDER_IMG} alt={sale.item_title} className="analytics-row-img" />
+                        <div>
+                          <div className="analytics-row-title">{sale.item_title}</div>
+                          <div className="analytics-row-price">
+                            {sale.buyer_name || 'Buyer'} · {formatDate(sale.completed_at)}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="analytics-row-stats">
+                        <div className="analytics-stat" title="Fulfillment">
+                          <span>{sale.fulfillment_method === 'pickup' ? 'Pickup' : 'Shipping'}</span>
+                        </div>
+                        {sale.shipment_status && (
+                          <div className="analytics-stat" title="Status">
+                            <span>{String(sale.shipment_status).replace(/_/g, ' ')}</span>
+                          </div>
+                        )}
+                        <div className="analytics-stat" title="Earned">
+                          <span>{formatPrice(sale.net_amount || sale.amount || 0, sale.currency)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {!sellerStats?.perItem?.length && !sellerStats?.sales?.length && userActiveItems.length === 0 && (
                 <div className="empty-state">
                   <h3 className="empty-title">No analytics data</h3>
                   <p className="empty-text">Create listings to see your performance</p>

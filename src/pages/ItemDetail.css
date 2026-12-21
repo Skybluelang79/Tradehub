@@ -898,6 +898,40 @@
   color: var(--text-secondary);
 }
 
+.checkout-fulfillment {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.checkout-fulfillment-option {
+  flex: 1;
+  padding: 9px 12px;
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.checkout-fulfillment-option.active {
+  border-color: var(--accent);
+  background: rgba(15, 138, 99, 0.06);
+  color: var(--accent);
+}
+
+.checkout-fulfillment-note {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: var(--background);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
 .checkout-methods {
   display: flex;
   flex-direction: column;

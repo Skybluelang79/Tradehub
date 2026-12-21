@@ -428,12 +428,17 @@ def create_shipment(order_id, user, body):
     if not items:
         raise HTTPException(status_code=400, detail={"error": "No items available to ship"})
 
+    is_pickup = order.get("fulfillment_method") == "pickup"
     carrier = str(body.get("carrier") or "").strip()
-    if not carrier:
+    if not carrier and not is_pickup:
         raise HTTPException(status_code=400, detail={"error": "Carrier is required"})
+    if not carrier:
+        carrier = "Pickup"
     tracking_number = str(body.get("trackingNumber") or "").strip()
     tracking_url = _tracking_url(body.get("trackingUrl"))
     service = str(body.get("service") or "").strip()
+    if not service and is_pickup:
+        service = "Local pickup"
     shipment = db.get(
         "SELECT * FROM shipments WHERE order_id = ? AND seller_id = ? "
         "ORDER BY created_at DESC LIMIT 1",
@@ -486,8 +491,9 @@ def create_shipment(order_id, user, body):
     notify(
         order["buyer_id"],
         "order",
-        "Your order has shipped",
-        f"{carrier} is now delivering your order."
+        "Your order is ready for pickup" if is_pickup else "Your order has shipped",
+        ("Your seller has marked the order ready for pickup."
+         if is_pickup else f"{carrier} is now delivering your order.")
         + (f" Tracking: {tracking_number}." if tracking_number else ""),
         json.dumps({"orderId": order_id, "shipmentId": shipment_id}),
     )

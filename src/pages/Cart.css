@@ -239,6 +239,16 @@
   color: var(--text-tertiary);
 }
 
+.cart-fulfillment-note {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: var(--background);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
 .cart-codes {
   display: flex;
   flex-direction: column;

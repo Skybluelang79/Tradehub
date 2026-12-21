@@ -113,6 +113,7 @@ export default function ItemDetail() {
   const [savedMethods, setSavedMethods] = useState([]);
   const [useSavedCard, setUseSavedCard] = useState(false);
   const [shippingAddressId, setShippingAddressId] = useState('');
+  const [fulfillmentMethod, setFulfillmentMethod] = useState('shipping');
   const [checkoutOrderId, setCheckoutOrderId] = useState('');
   const [showShareModal, setShowShareModal] = useState(false);
   const [showOfferModal, setShowOfferModal] = useState(false);
@@ -170,7 +171,15 @@ export default function ItemDetail() {
 
   useEffect(() => {
     checkoutKeyRef.current = null;
-  }, [selectedItem?.id, checkoutMethod, internationalCard, giftCode, useSavedCard, savedMethods, shippingAddressId]);
+  }, [selectedItem?.id, checkoutMethod, fulfillmentMethod, internationalCard, giftCode, useSavedCard, savedMethods, shippingAddressId]);
+
+  const pickupAvailable = selectedItem
+    && selectedItem.pickup_available !== false
+    && selectedItem.pickupAvailable !== false;
+
+  useEffect(() => {
+    if (!pickupAvailable && fulfillmentMethod === 'pickup') setFulfillmentMethod('shipping');
+  }, [pickupAvailable, fulfillmentMethod]);
 
   const askAi = async () => {
     if (!selectedItem) return;
@@ -284,6 +293,7 @@ export default function ItemDetail() {
     setCheckoutOrderId('');
     checkoutKeyRef.current = null;
     setCheckoutMethod('card');
+    setFulfillmentMethod('shipping');
     api.payments.methods().then((r) => setSavedMethods(r.methods || [])).catch(() => {});
     api.payments.options().then((r) => {
       const methods = (r.methods || []).filter((m) => m.enabled !== false);
@@ -304,7 +314,7 @@ export default function ItemDetail() {
 
   const handleCheckout = async () => {
     if (!selectedItem) return;
-    if (!shippingAddressId) {
+    if (fulfillmentMethod === 'shipping' && !shippingAddressId) {
       setCheckoutError('Add a shipping address before checking out.');
       return;
     }
@@ -317,6 +327,7 @@ export default function ItemDetail() {
       const payload = {
         itemId: selectedItem.id,
         method: checkoutMethod,
+        fulfillmentMethod,
         shippingAddressId,
         internationalCard,
       };
@@ -1497,11 +1508,34 @@ export default function ItemDetail() {
               </div>
             </div>
 
-            <ShippingAddressSelect
-              value={shippingAddressId}
-              onChange={setShippingAddressId}
-              disabled={checkoutBusy}
-            />
+            <div className="checkout-fulfillment">
+              <button
+                type="button"
+                className={`checkout-fulfillment-option ${fulfillmentMethod === 'shipping' ? 'active' : ''}`}
+                onClick={() => setFulfillmentMethod('shipping')}
+                disabled={checkoutBusy}
+              >
+                Shipping
+              </button>
+              <button
+                type="button"
+                className={`checkout-fulfillment-option ${fulfillmentMethod === 'pickup' ? 'active' : ''}`}
+                onClick={() => setFulfillmentMethod('pickup')}
+                disabled={checkoutBusy || !pickupAvailable}
+              >
+                Local pickup
+              </button>
+            </div>
+
+            {fulfillmentMethod === 'shipping' ? (
+              <ShippingAddressSelect
+                value={shippingAddressId}
+                onChange={setShippingAddressId}
+                disabled={checkoutBusy}
+              />
+            ) : (
+              <p className="checkout-fulfillment-note">Arrange pickup details with the seller after checkout.</p>
+            )}
 
             <div className="checkout-methods">
               {displayMethods.map((m) => {

@@ -16,6 +16,7 @@ export default function Cart({ onClose }) {
   const { addToast } = useToast();
 
   const [method, setMethod] = useState('card');
+  const [fulfillmentMethod, setFulfillmentMethod] = useState('shipping');
   const [availableMethods, setAvailableMethods] = useState(null);
   const [promoCode, setPromoCode] = useState('');
   const [giftCode, setGiftCode] = useState('');
@@ -56,7 +57,10 @@ export default function Cart({ onClose }) {
     const timer = setTimeout(async () => {
       setQuoteBusy(true);
       try {
-        const payload = { method: method === 'gift_card' ? 'card' : method };
+        const payload = {
+          method: method === 'gift_card' ? 'card' : method,
+          fulfillmentMethod,
+        };
         if (shippingAddressId) payload.shippingAddressId = shippingAddressId;
         if (method === 'gift_card' && giftCode.trim()) payload.giftCardCode = giftCode.trim();
         if (promoCode.trim()) payload.promoCode = promoCode.trim();
@@ -69,15 +73,22 @@ export default function Cart({ onClose }) {
       }
     }, 250);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [isAuthenticated, cart, method, shippingAddressId, promoCode, giftCode]);
+  }, [isAuthenticated, cart, method, fulfillmentMethod, shippingAddressId, promoCode, giftCode]);
 
   useEffect(() => {
     checkoutKeyRef.current = null;
-  }, [method, shippingAddressId, useSavedCard, defaultCard?.id, promoCode, giftCode]);
+  }, [method, fulfillmentMethod, shippingAddressId, useSavedCard, defaultCard?.id, promoCode, giftCode]);
 
   const subtotalCents = cart.reduce((s, it) => s + Math.round((it.sale_price || it.price) * it.quantity * 100), 0);
   const itemCount = cart.reduce((s, it) => s + it.quantity, 0);
   const defaultCard = savedMethods.find((m) => m.is_default) || savedMethods[0];
+  const pickupAvailable = cart.length > 0 && cart.every((item) =>
+    item.pickup_available !== false && item.pickupAvailable !== false
+  );
+
+  useEffect(() => {
+    if (!pickupAvailable && fulfillmentMethod === 'pickup') setFulfillmentMethod('shipping');
+  }, [pickupAvailable, fulfillmentMethod]);
 
   const handleOpenItem = (itemId) => {
     const item = items.find((i) => i.id === itemId);
@@ -117,7 +128,7 @@ export default function Cart({ onClose }) {
 
   const handleCheckout = async () => {
     if (!cart.length) return;
-    if (!shippingAddressId) {
+    if (fulfillmentMethod === 'shipping' && !shippingAddressId) {
       setError('Add a shipping address before checking out.');
       return;
     }
@@ -130,6 +141,7 @@ export default function Cart({ onClose }) {
     try {
       const payload = {
         method: method === 'gift_card' ? 'card' : method,
+        fulfillmentMethod,
         shippingAddressId,
       };
       if (useSavedCard && defaultCard) payload.paymentMethodId = defaultCard.id;
@@ -339,11 +351,34 @@ export default function Cart({ onClose }) {
               {quote?.feeNote && <p className="cart-fee-note">{quote.feeNote}</p>}
               {quoteBusy && <p className="cart-fee-note">Updating total…</p>}
 
-              <ShippingAddressSelect
-                value={shippingAddressId}
-                onChange={setShippingAddressId}
-                disabled={busy}
-              />
+              <div className="cart-methods">
+                <button
+                  type="button"
+                  className={`cart-method ${fulfillmentMethod === 'shipping' ? 'active' : ''}`}
+                  onClick={() => setFulfillmentMethod('shipping')}
+                  disabled={busy}
+                >
+                  Shipping
+                </button>
+                <button
+                  type="button"
+                  className={`cart-method ${fulfillmentMethod === 'pickup' ? 'active' : ''}`}
+                  onClick={() => setFulfillmentMethod('pickup')}
+                  disabled={busy || !pickupAvailable}
+                >
+                  Local pickup
+                </button>
+              </div>
+
+              {fulfillmentMethod === 'shipping' ? (
+                <ShippingAddressSelect
+                  value={shippingAddressId}
+                  onChange={setShippingAddressId}
+                  disabled={busy}
+                />
+              ) : (
+                <p className="cart-fulfillment-note">Arrange pickup details with the seller after checkout.</p>
+              )}
 
               <div className="cart-codes">
                 <input
