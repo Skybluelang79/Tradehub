@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Header } from '../components/layout';
 import { useApp } from '../context';
 import { useAuth } from '../context/AuthContext';
@@ -29,6 +29,7 @@ export default function Cart({ onClose }) {
   const [completedOrderId, setCompletedOrderId] = useState('');
   const [quote, setQuote] = useState(null);
   const [quoteBusy, setQuoteBusy] = useState(false);
+  const checkoutKeyRef = useRef(null);
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -69,6 +70,10 @@ export default function Cart({ onClose }) {
     }, 250);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [isAuthenticated, cart, method, shippingAddressId, promoCode, giftCode]);
+
+  useEffect(() => {
+    checkoutKeyRef.current = null;
+  }, [method, shippingAddressId, useSavedCard, defaultCard?.id, promoCode, giftCode]);
 
   const subtotalCents = cart.reduce((s, it) => s + Math.round((it.sale_price || it.price) * it.quantity * 100), 0);
   const itemCount = cart.reduce((s, it) => s + it.quantity, 0);
@@ -120,6 +125,8 @@ export default function Cart({ onClose }) {
     setError('');
     setSuccess(false);
     setBankIntent(null);
+    const checkoutKey = checkoutKeyRef.current || api.newCheckoutKey();
+    checkoutKeyRef.current = checkoutKey;
     try {
       const payload = {
         method: method === 'gift_card' ? 'card' : method,
@@ -129,12 +136,13 @@ export default function Cart({ onClose }) {
       if (method === 'gift_card' && giftCode.trim()) payload.giftCardCode = giftCode.trim();
       if (promoCode.trim()) payload.promoCode = promoCode.trim();
 
-      const res = await api.payments.cart.checkout(payload);
+      const res = await api.payments.cart.checkout(payload, checkoutKey);
 
       if (res.paid || res.demo) {
         setCompletedOrderId(res.orderId || '');
         setSuccess(true);
         setBusy(false);
+        checkoutKeyRef.current = null;
         await refreshCart();
         addToast('Purchase complete! Payment is held in escrow.', 'success');
         return;
@@ -162,6 +170,7 @@ export default function Cart({ onClose }) {
           setCompletedOrderId(res.orderId || '');
           setSuccess(true);
           setBusy(false);
+          checkoutKeyRef.current = null;
           await refreshCart();
           addToast('Purchase complete! Payment is held in escrow.', 'success');
         },

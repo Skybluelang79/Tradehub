@@ -141,6 +141,7 @@ export default function ItemDetail() {
   // shape the rest of the page already renders. The monotonic fetch id keeps
   // a slow response from overwriting a newer seller's reviews.
   const reviewsFetchIdRef = useRef(0);
+  const checkoutKeyRef = useRef(null);
   const fetchSellerReviews = useCallback(() => {
     const sellerId = selectedItem?.sellerId;
     if (!sellerId) return Promise.resolve();
@@ -166,6 +167,10 @@ export default function ItemDetail() {
   const [aiBusy, setAiBusy] = useState(false);
   const [guide, setGuide] = useState('');
   const [guideBusy, setGuideBusy] = useState(false);
+
+  useEffect(() => {
+    checkoutKeyRef.current = null;
+  }, [selectedItem?.id, checkoutMethod, internationalCard, giftCode, useSavedCard, savedMethods, shippingAddressId]);
 
   const askAi = async () => {
     if (!selectedItem) return;
@@ -277,6 +282,7 @@ export default function ItemDetail() {
     setCheckoutResult(null);
     setCheckoutError('');
     setCheckoutOrderId('');
+    checkoutKeyRef.current = null;
     setCheckoutMethod('card');
     api.payments.methods().then((r) => setSavedMethods(r.methods || [])).catch(() => {});
     api.payments.options().then((r) => {
@@ -305,6 +311,8 @@ export default function ItemDetail() {
     setCheckoutBusy(true);
     setCheckoutError('');
     setCheckoutBreakdown(null);
+    const checkoutKey = checkoutKeyRef.current || api.newCheckoutKey();
+    checkoutKeyRef.current = checkoutKey;
     try {
       const payload = {
         itemId: selectedItem.id,
@@ -317,7 +325,7 @@ export default function ItemDetail() {
       }
       const defaultCard = savedMethods.find((m) => m.is_default) || savedMethods[0];
       if (useSavedCard && defaultCard) payload.paymentMethodId = defaultCard.id;
-      const res = await api.payments.createIntent(payload);
+      const res = await api.payments.createIntent(payload, checkoutKey);
       setCheckoutBreakdown({
         merchandiseCents: res.merchandiseCents ?? Math.round(displayPrice * 100),
         shippingCents: res.shippingCents ?? 0,
@@ -338,6 +346,7 @@ export default function ItemDetail() {
         setCheckoutOrderId(res.orderId || '');
         setCheckoutResult(res);
         setCheckoutBusy(false);
+        checkoutKeyRef.current = null;
             addToast('Payment held in escrow — confirm delivery in Payments to release it.', 'success');
         return;
       }
@@ -376,6 +385,7 @@ export default function ItemDetail() {
             setCheckoutOrderId(res.orderId || '');
             setCheckoutResult({ ...verified, orderId: res.orderId });
             setCheckoutBusy(false);
+            checkoutKeyRef.current = null;
         addToast('Payment held in escrow — confirm delivery in Payments to release it.', 'success');
           }
         },

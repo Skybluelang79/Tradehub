@@ -514,6 +514,18 @@ CREATE TABLE IF NOT EXISTS gift_card_purchases (
   FOREIGN KEY (brand_id) REFERENCES gift_card_brands(id)
 );
 
+CREATE TABLE IF NOT EXISTS checkout_idempotency (
+  user_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  endpoint TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'in_progress',
+  response_json TEXT,
+  created_at TEXT DEFAULT (datetime('now')),
+  completed_at TEXT,
+  PRIMARY KEY (user_id, key)
+);
+
 CREATE TABLE IF NOT EXISTS payouts (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,

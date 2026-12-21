@@ -17,6 +17,15 @@ function getToken() {
   return authToken;
 }
 
+function newCheckoutKey() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+  return `chk-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function checkoutHeaders(key) {
+  return key ? { 'Idempotency-Key': key } : {};
+}
+
 async function request(path, options = {}) {
   const headers = { 'Content-Type': 'application/json', ...options.headers };
   const token = options.asAdmin
@@ -111,9 +120,10 @@ async function adminUpload(path, file) {
   return data;
 }
 
-export { setToken, getToken };
+export { setToken, getToken, newCheckoutKey };
 
 export const api = {
+  newCheckoutKey,
   auth: {
     signup: (data) => request('/auth/signup', { method: 'POST', body: JSON.stringify(data) }),
     login: (data) => request('/auth/login', { method: 'POST', body: JSON.stringify(data) }),
@@ -222,7 +232,7 @@ export const api = {
       update: (itemId, quantity) => request(`/payments/cart/${itemId}`, { method: 'PUT', body: JSON.stringify({ quantity }) }),
       remove: (itemId) => request(`/payments/cart/${itemId}`, { method: 'DELETE' }),
       clear: () => request('/payments/cart', { method: 'DELETE' }),
-      checkout: (data) => request('/payments/cart/checkout', { method: 'POST', body: JSON.stringify(data) }),
+      checkout: (data, key) => request('/payments/cart/checkout', { method: 'POST', body: JSON.stringify(data), headers: checkoutHeaders(key) }),
       quote: (data) => request('/payments/cart/quote', { method: 'POST', body: JSON.stringify(data) }),
     },
     methods: () => request('/payments/methods'),
@@ -255,7 +265,7 @@ export const api = {
     voidGiftCard: (id) => adminRequest(`/payments/gift-cards/${id}/void`, { method: 'POST' }),
     resetGiftCard: (id) => adminRequest(`/payments/gift-cards/${id}/reset`, { method: 'POST' }),
     confirmFunds: (txnId) => adminRequest(`/payments/admin/fund-confirmed/${txnId}`, { method: 'POST' }),
-    createIntent: (data) => request('/payments/create-intent', { method: 'POST', body: JSON.stringify(data) }),
+    createIntent: (data, key) => request('/payments/create-intent', { method: 'POST', body: JSON.stringify(data), headers: checkoutHeaders(key) }),
     bankTransfer: (reference) => request(`/payments/bank-transfer/${reference}`),
     verify: (reference) => request(`/payments/verify/${reference}`, { method: 'POST' }),
     confirm: (txnId) => request(`/payments/confirm/${txnId}`, { method: 'POST' }),

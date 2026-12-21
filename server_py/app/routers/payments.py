@@ -1,8 +1,9 @@
+import hashlib
 import json
 import logging
 import uuid
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, Header, HTTPException
 
 from .. import commerce, config, db, orders_service, payment_providers
 from ..currencies import convert, DEFAULT_CURRENCY, is_paystack_currency, is_valid_currency, normalize_currency, USD_RATES
@@ -32,6 +33,105 @@ ALLOW_DEMO_PAYMENTS = config.DEMO_MODE and not config.IS_PRODUCTION
 # Paystack's NGN minimum for card charges is ₦50 (5000 kobo); a ₦1 charge is
 # rejected with a 400. The nominal amount is refunded after the card is saved.
 CARD_SAVE_AMOUNT_MINOR = 5000
+
+
+class IdempotentReplay(Exception):
+    def __init__(self, response):
+        self.response = response
+
+
+class CheckoutIdempotency:
+    def __init__(self, key, fingerprint):
+        self.key = key
+        self.fingerprint = fingerprint
+
+    def complete(self, response):
+        db.run(
+            "UPDATE checkout_idempotency SET status = 'completed', response_json = ?, completed_at = ? "
+            "WHERE user_id = ? AND key = ?",
+            (json.dumps(response), utc_now(), self._user_id, self.key),
+        )
+
+    def fail(self):
+        db.run(
+            "DELETE FROM checkout_idempotency WHERE user_id = ? AND key = ? AND status = 'in_progress'",
+            (self._user_id, self.key),
+        )
+
+    def bind_user(self, user_id):
+        self._user_id = user_id
+        return self
+
+
+def _checkout_fingerprint(endpoint, user_id, body):
+    payload = json.dumps(
+        {"endpoint": endpoint, "userId": user_id, "body": body},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def begin_checkout_idempotency(key, user_id, endpoint, body):
+    key = str(key or "").strip()
+    if not key:
+        return None
+    if len(key) > 200:
+        raise HTTPException(status_code=400, detail={"error": "Idempotency key is too long"})
+
+    fingerprint = _checkout_fingerprint(endpoint, user_id, body)
+    existing = db.get(
+        "SELECT * FROM checkout_idempotency WHERE user_id = ? AND key = ?",
+        (user_id, key),
+    )
+    if not existing:
+        claimed = db.run(
+            "INSERT OR IGNORE INTO checkout_idempotency "
+            "(user_id, key, endpoint, request_hash, status) VALUES (?, ?, ?, ?, 'in_progress')",
+            (user_id, key, endpoint, fingerprint),
+        )
+        if claimed.get("changes"):
+            return CheckoutIdempotency(key, fingerprint).bind_user(user_id)
+        existing = db.get(
+            "SELECT * FROM checkout_idempotency WHERE user_id = ? AND key = ?",
+            (user_id, key),
+        )
+
+    if existing["request_hash"] != fingerprint:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "Idempotency key was already used for a different checkout request"},
+        )
+    if existing["status"] == "completed" and existing["response_json"]:
+        raise IdempotentReplay(json.loads(existing["response_json"]))
+    raise HTTPException(
+        status_code=409,
+        detail={"error": "Checkout with this idempotency key is already in progress"},
+    )
+
+
+def _run_idempotent_checkout(key, user_id, endpoint, body, impl):
+    try:
+        idem = begin_checkout_idempotency(key, user_id, endpoint, body)
+    except IdempotentReplay as replay:
+        return replay.response
+    if idem is None:
+        return impl(None)
+    try:
+        result = impl(idem.key)
+    except Exception:
+        idem.fail()
+        raise
+    idem.complete(result)
+    return result
+
+
+def checkout_reference(key, prefix):
+    if not key:
+        return str(uuid.uuid4())
+    digest = hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:24]
+    return f"{prefix}_{digest}"
 
 
 # ---- Public helpers (shared with scheduler/admin in the Node service) ---------
@@ -1272,11 +1372,25 @@ def payment_options(user: dict = Depends(require_user)):
 
 
 @router.post("/create-intent")
-def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
+def create_intent(
+    user: dict = Depends(require_user),
+    body: dict = Body(...),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    return _run_idempotent_checkout(
+        idempotency_key or body.get("idempotencyKey"),
+        user["id"],
+        "create-intent",
+        body,
+        lambda checkout_key: _create_intent(user, body, checkout_key),
+    )
+
+
+def _create_intent(user: dict, body: dict, idempotency_key: str | None = None):
     try:
         b = build_checkout(body, user["id"])
         method = normalize_payment_method(body.get("method"))
-        txn_id = str(uuid.uuid4())
+        txn_id = checkout_reference(idempotency_key, "txn")
 
         risk = {
             "release_available_at": None,
@@ -1297,26 +1411,27 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
         order_fee = dict(processing_fee_cents=b.get("processing_fee_cents",0), surcharge_cents=b.get("surcharge_cents",0), fx_spread_cents=b.get("fx_spread_cents",0))
 
         if b["charge_cents"] == 0:
-            apply_credit(user["id"], b["gift_card"], b["credit_cents"])
-            insert_transaction(
-                txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
-                buyer_id=user["id"], seller_id=b["item"]["seller_id"], method="credit", status="pending",
-                paystack_ref=None, payment_method_id=None, promo_code=b["promo_code_used"],
-                discount_amount=b["promo_discount"], original_amount=b["base_amount"],
-                credit_cents=b["credit_cents"], provider_ref=None,
-                variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-                quantity=b["quantity"], **common_fee, **risk,
-            )
-            order_id = attach_checkout_order(
-                buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
-                method="credit", status="processing", currency=b["currency"],
-                total_cents=b["amount_cents"], payment_reference=txn_id,
-                shipping_address_id=body.get("shippingAddressId"),
-                shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
-                fulfillment_method=b["fulfillment_method"],
-                shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-                tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
-            )
+            with db.transaction():
+                apply_credit(user["id"], b["gift_card"], b["credit_cents"])
+                insert_transaction(
+                    txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
+                    buyer_id=user["id"], seller_id=b["item"]["seller_id"], method="credit", status="pending",
+                    paystack_ref=None, payment_method_id=None, promo_code=b["promo_code_used"],
+                    discount_amount=b["promo_discount"], original_amount=b["base_amount"],
+                    credit_cents=b["credit_cents"], provider_ref=None,
+                    variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
+                    quantity=b["quantity"], **common_fee, **risk,
+                )
+                order_id = attach_checkout_order(
+                    buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
+                    method="credit", status="processing", currency=b["currency"],
+                    total_cents=b["amount_cents"], payment_reference=txn_id,
+                    shipping_address_id=body.get("shippingAddressId"),
+                    shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
+                    fulfillment_method=b["fulfillment_method"],
+                    shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
+                    tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
+                )
             return {
                 "transactionId": txn_id, "orderId": order_id, "status": "pending", "method": "credit", "paid": True,
                 "amountCents": b["amount_cents"], "merchandiseCents": b["merchandise_cents"], "creditCents": b["credit_cents"],
@@ -1356,26 +1471,27 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
             except PaystackError as err:
                 raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
             ensure_charge_succeeded(charge)
-            apply_credit(user["id"], b["gift_card"], b["credit_cents"])
-            insert_transaction(
-                txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
-                buyer_id=user["id"], seller_id=b["item"]["seller_id"], method="saved_card", status="pending",
-                paystack_ref=txn_id, payment_method_id=saved_method["id"], promo_code=b["promo_code_used"],
-                discount_amount=b["promo_discount"], original_amount=b["base_amount"],
-                credit_cents=b["credit_cents"], provider_ref=None,
-                variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-                quantity=b["quantity"], **common_fee, **risk,
-            )
-            order_id = attach_checkout_order(
-                buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
-                method="saved_card", status="processing", currency=b["currency"],
-                total_cents=b["amount_cents"], payment_reference=txn_id,
-                shipping_address_id=body.get("shippingAddressId"),
-                shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
-                fulfillment_method=b["fulfillment_method"],
-                shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-                tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
-            )
+            with db.transaction():
+                apply_credit(user["id"], b["gift_card"], b["credit_cents"])
+                insert_transaction(
+                    txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
+                    buyer_id=user["id"], seller_id=b["item"]["seller_id"], method="saved_card", status="pending",
+                    paystack_ref=txn_id, payment_method_id=saved_method["id"], promo_code=b["promo_code_used"],
+                    discount_amount=b["promo_discount"], original_amount=b["base_amount"],
+                    credit_cents=b["credit_cents"], provider_ref=None,
+                    variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
+                    quantity=b["quantity"], **common_fee, **risk,
+                )
+                order_id = attach_checkout_order(
+                    buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
+                    method="saved_card", status="processing", currency=b["currency"],
+                    total_cents=b["amount_cents"], payment_reference=txn_id,
+                    shipping_address_id=body.get("shippingAddressId"),
+                    shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
+                    fulfillment_method=b["fulfillment_method"],
+                    shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
+                    tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
+                )
             notify(user["id"], "payment", "Payment Received",
                    f"Payment of {b['amount']} {b['currency']} for \"{b['item']['title']}\" was received and is held in escrow.")
             return {
@@ -1404,27 +1520,28 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                     "tradehub_transaction": txn_id,
                 },
             )
-            apply_credit(user["id"], b["gift_card"], b["credit_cents"])
             external_risk = {**risk, "payment_provider": external_provider.name}
-            insert_transaction(
-                txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
-                buyer_id=user["id"], seller_id=b["item"]["seller_id"], method=method, status="awaiting_payment",
-                paystack_ref=txn_id, payment_method_id=None, promo_code=b["promo_code_used"],
-                discount_amount=b["promo_discount"], original_amount=b["base_amount"],
-                credit_cents=b["credit_cents"], provider_ref=txn_id,
-                variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-                quantity=b["quantity"], **common_fee, **external_risk,
-            )
-            order_id = attach_checkout_order(
-                buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
-                method=method, status="awaiting_payment", currency=b["currency"],
-                total_cents=b["amount_cents"], payment_reference=txn_id,
-                shipping_address_id=body.get("shippingAddressId"),
-                shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
-                fulfillment_method=b["fulfillment_method"],
-                shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-                tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
-            )
+            with db.transaction():
+                apply_credit(user["id"], b["gift_card"], b["credit_cents"])
+                insert_transaction(
+                    txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
+                    buyer_id=user["id"], seller_id=b["item"]["seller_id"], method=method, status="awaiting_payment",
+                    paystack_ref=txn_id, payment_method_id=None, promo_code=b["promo_code_used"],
+                    discount_amount=b["promo_discount"], original_amount=b["base_amount"],
+                    credit_cents=b["credit_cents"], provider_ref=txn_id,
+                    variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
+                    quantity=b["quantity"], **common_fee, **external_risk,
+                )
+                order_id = attach_checkout_order(
+                    buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
+                    method=method, status="awaiting_payment", currency=b["currency"],
+                    total_cents=b["amount_cents"], payment_reference=txn_id,
+                    shipping_address_id=body.get("shippingAddressId"),
+                    shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
+                    fulfillment_method=b["fulfillment_method"],
+                    shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
+                    tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
+                )
             return {
                 "transactionId": txn_id, "orderId": order_id, "reference": txn_id,
                 "authorizationUrl": initialized.get("authorization_url"),
@@ -1445,26 +1562,27 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                     status_code=503,
                     detail={"error": "Payments are not configured. Set PAYSTACK_SECRET_KEY or enable DEMO_MODE."},
                 )
-            apply_credit(user["id"], b["gift_card"], b["credit_cents"])
-            insert_transaction(
-                txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
-                buyer_id=user["id"], seller_id=b["item"]["seller_id"], method=method, status="pending",
-                paystack_ref=f"demo_{txn_id}", payment_method_id=None, promo_code=b["promo_code_used"],
-                discount_amount=b["promo_discount"], original_amount=b["base_amount"],
-                credit_cents=b["credit_cents"], provider_ref=None,
-                variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-                quantity=b["quantity"], **common_fee, **risk,
-            )
-            order_id = attach_checkout_order(
-                buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
-                method=method, status="processing", currency=b["currency"],
-                total_cents=b["amount_cents"], payment_reference=txn_id,
-                shipping_address_id=body.get("shippingAddressId"),
-                shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
-                fulfillment_method=b["fulfillment_method"],
-                shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-                tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
-            )
+            with db.transaction():
+                apply_credit(user["id"], b["gift_card"], b["credit_cents"])
+                insert_transaction(
+                    txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
+                    buyer_id=user["id"], seller_id=b["item"]["seller_id"], method=method, status="pending",
+                    paystack_ref=f"demo_{txn_id}", payment_method_id=None, promo_code=b["promo_code_used"],
+                    discount_amount=b["promo_discount"], original_amount=b["base_amount"],
+                    credit_cents=b["credit_cents"], provider_ref=None,
+                    variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
+                    quantity=b["quantity"], **common_fee, **risk,
+                )
+                order_id = attach_checkout_order(
+                    buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
+                    method=method, status="processing", currency=b["currency"],
+                    total_cents=b["amount_cents"], payment_reference=txn_id,
+                    shipping_address_id=body.get("shippingAddressId"),
+                    shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
+                    fulfillment_method=b["fulfillment_method"],
+                    shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
+                    tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
+                )
             return {
                 "demo": True, "transactionId": txn_id, "orderId": order_id, "status": "pending", "paid": True,
                 "amountCents": b["amount_cents"], "merchandiseCents": b["merchandise_cents"], "creditCents": b["credit_cents"],
@@ -1491,27 +1609,28 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 )
             except PaystackError as err:
                 raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
-            apply_credit(user["id"], b["gift_card"], b["credit_cents"])
-            insert_transaction(
-                txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
-                buyer_id=user["id"], seller_id=b["item"]["seller_id"], method=method, status="awaiting_payment",
-                paystack_ref=txn_id, payment_method_id=None, promo_code=b["promo_code_used"],
-                discount_amount=b["promo_discount"], original_amount=b["base_amount"],
-                credit_cents=b["credit_cents"], provider_ref=None,
-                variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-                quantity=b["quantity"], **common_fee, **risk,
-            )
-            attach_bank_details(txn_id, charge)
-            order_id = attach_checkout_order(
-                buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
-                method=method, status="awaiting_payment", currency=b["currency"],
-                total_cents=b["amount_cents"], payment_reference=txn_id,
-                shipping_address_id=body.get("shippingAddressId"),
-                shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
-                fulfillment_method=b["fulfillment_method"],
-                shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-                tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
-            )
+            with db.transaction():
+                apply_credit(user["id"], b["gift_card"], b["credit_cents"])
+                insert_transaction(
+                    txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
+                    buyer_id=user["id"], seller_id=b["item"]["seller_id"], method=method, status="awaiting_payment",
+                    paystack_ref=txn_id, payment_method_id=None, promo_code=b["promo_code_used"],
+                    discount_amount=b["promo_discount"], original_amount=b["base_amount"],
+                    credit_cents=b["credit_cents"], provider_ref=None,
+                    variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
+                    quantity=b["quantity"], **common_fee, **risk,
+                )
+                attach_bank_details(txn_id, charge)
+                order_id = attach_checkout_order(
+                    buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
+                    method=method, status="awaiting_payment", currency=b["currency"],
+                    total_cents=b["amount_cents"], payment_reference=txn_id,
+                    shipping_address_id=body.get("shippingAddressId"),
+                    shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
+                    fulfillment_method=b["fulfillment_method"],
+                    shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
+                    tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
+                )
             txn = db.get("SELECT * FROM transactions WHERE id = ?", (txn_id,))
             return {
                 "transactionId": txn_id, "orderId": order_id, "reference": txn_id,
@@ -1544,26 +1663,27 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
             )
         except PaystackError as err:
             raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
-        apply_credit(user["id"], b["gift_card"], b["credit_cents"])
-        insert_transaction(
-            txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
-            buyer_id=user["id"], seller_id=b["item"]["seller_id"], method=method, status="awaiting_payment",
-            paystack_ref=txn_id, payment_method_id=None, promo_code=b["promo_code_used"],
-            discount_amount=b["promo_discount"], original_amount=b["base_amount"],
-            credit_cents=b["credit_cents"], provider_ref=None,
-            variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-            quantity=b["quantity"], **common_fee, **risk,
-        )
-        order_id = attach_checkout_order(
-            buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
-            method=method, status="awaiting_payment", currency=b["currency"],
-            total_cents=b["amount_cents"], payment_reference=txn_id,
-            shipping_address_id=body.get("shippingAddressId"),
-            shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
-            fulfillment_method=b["fulfillment_method"],
-            shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-            tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
-        )
+        with db.transaction():
+            apply_credit(user["id"], b["gift_card"], b["credit_cents"])
+            insert_transaction(
+                txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
+                buyer_id=user["id"], seller_id=b["item"]["seller_id"], method=method, status="awaiting_payment",
+                paystack_ref=txn_id, payment_method_id=None, promo_code=b["promo_code_used"],
+                discount_amount=b["promo_discount"], original_amount=b["base_amount"],
+                credit_cents=b["credit_cents"], provider_ref=None,
+                variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
+                quantity=b["quantity"], **common_fee, **risk,
+            )
+            order_id = attach_checkout_order(
+                buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
+                method=method, status="awaiting_payment", currency=b["currency"],
+                total_cents=b["amount_cents"], payment_reference=txn_id,
+                shipping_address_id=body.get("shippingAddressId"),
+                shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
+                fulfillment_method=b["fulfillment_method"],
+                shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
+                tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
+            )
         return {
             "transactionId": txn_id, "orderId": order_id, "reference": txn_id,
             "accessCode": initialized.get("access_code"), "authorizationUrl": initialized.get("authorization_url"),
@@ -1765,7 +1885,21 @@ def clear_cart(user: dict = Depends(require_user)):
 
 
 @router.post("/cart/checkout")
-def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
+def cart_checkout(
+    user: dict = Depends(require_user),
+    body: dict = Body(...),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    return _run_idempotent_checkout(
+        idempotency_key or body.get("idempotencyKey"),
+        user["id"],
+        "cart-checkout",
+        body,
+        lambda checkout_key: _cart_checkout(user, body, checkout_key),
+    )
+
+
+def _cart_checkout(user: dict, body: dict, idempotency_key: str | None = None):
     try:
         raw_method = body.get("method", "card")
         method = normalize_payment_method(raw_method)
@@ -1929,8 +2063,10 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             "currency": currency,
         })
 
-        txn_ids = [str(uuid.uuid4()) for _ in allocated]
-        paystack_ref = str(uuid.uuid4()) if charge_cents > 0 else None
+        txn_ids = [
+            checkout_reference(idempotency_key, f"txn_{i}") for i in range(len(allocated))
+        ]
+        paystack_ref = checkout_reference(idempotency_key, "chk") if charge_cents > 0 else None
         order_args = {
             "shipping_cents": shipping_cents,
             "tax_cents": tax_cents,
@@ -1942,16 +2078,17 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
         }
 
         if charge_cents == 0:
-            apply_credit(user["id"], gift_card, credit_cents)
-            for i, l in enumerate(allocated):
-                insert_cart_line(l, i, txn_ids, "credit", "pending", None, None, promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
-            order_id = attach_checkout_order(
-                buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
-                method="credit", status="processing", currency=currency,
-                total_cents=total_cents, payment_reference=txn_ids[0],
-                shipping_address_id=shipping_address_id, **order_args, **order_fee,
-            )
-            db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
+            with db.transaction():
+                apply_credit(user["id"], gift_card, credit_cents)
+                for i, l in enumerate(allocated):
+                    insert_cart_line(l, i, txn_ids, "credit", "pending", None, None, promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
+                order_id = attach_checkout_order(
+                    buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
+                    method="credit", status="processing", currency=currency,
+                    total_cents=total_cents, payment_reference=txn_ids[0],
+                    shipping_address_id=shipping_address_id, **order_args, **order_fee,
+                )
+                db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             return {"paid": True, "status": "pending", "method": "credit", "transactionIds": txn_ids,
                     "orderId": order_id, "totalCents": total_cents, "creditCents": credit_cents,
                     "processingFeeCents": processing_fee_cents, "surchargeCents": surcharge_cents, "fxSpreadCents": fx_spread_cents,
@@ -1985,20 +2122,21 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             except PaystackError as err:
                 raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
             ensure_charge_succeeded(charge)
-            apply_credit(user["id"], gift_card, credit_cents)
-            for i, l in enumerate(allocated):
-                insert_cart_line(l, i, txn_ids, "saved_card", "pending", paystack_ref, saved_method["id"],
-                                 promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
-            order_id = attach_checkout_order(
-                buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
-                method="saved_card", status="processing", currency=currency,
-                total_cents=total_cents, payment_reference=paystack_ref or txn_ids[0],
-                shipping_address_id=shipping_address_id, **order_args, **order_fee,
-            )
+            with db.transaction():
+                apply_credit(user["id"], gift_card, credit_cents)
+                for i, l in enumerate(allocated):
+                    insert_cart_line(l, i, txn_ids, "saved_card", "pending", paystack_ref, saved_method["id"],
+                                     promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
+                order_id = attach_checkout_order(
+                    buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
+                    method="saved_card", status="processing", currency=currency,
+                    total_cents=total_cents, payment_reference=paystack_ref or txn_ids[0],
+                    shipping_address_id=shipping_address_id, **order_args, **order_fee,
+                )
+                db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             for l in allocated:
                 notify(user["id"], "payment", "Payment Received",
                        f"Payment for \"{l['item']['title']}\" was received and is held in escrow.")
-            db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             return {"paid": True, "status": "pending", "method": "saved_card", "transactionIds": txn_ids,
                     "orderId": order_id, "totalCents": total_cents, "chargeCents": charge_cents,
                     "creditCents": credit_cents, "processingFeeCents": processing_fee_cents, "surchargeCents": surcharge_cents, "fxSpreadCents": fx_spread_cents,
@@ -2021,21 +2159,22 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
                     "tradehub_transaction": paystack_ref,
                 },
             )
-            apply_credit(user["id"], gift_card, credit_cents)
             external_risk = {**risk, "payment_provider": external_provider.name}
-            for i, l in enumerate(allocated):
-                insert_cart_line(
-                    l, i, txn_ids, method, "awaiting_payment", paystack_ref, None,
-                    promo_code_used, currency, user["id"],
-                    fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=external_risk,
+            with db.transaction():
+                apply_credit(user["id"], gift_card, credit_cents)
+                for i, l in enumerate(allocated):
+                    insert_cart_line(
+                        l, i, txn_ids, method, "awaiting_payment", paystack_ref, None,
+                        promo_code_used, currency, user["id"],
+                        fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=external_risk,
+                    )
+                order_id = attach_checkout_order(
+                    buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
+                    method=method, status="awaiting_payment", currency=currency,
+                    total_cents=total_cents, payment_reference=paystack_ref,
+                    shipping_address_id=shipping_address_id, **order_args, **order_fee,
                 )
-            order_id = attach_checkout_order(
-                buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
-                method=method, status="awaiting_payment", currency=currency,
-                total_cents=total_cents, payment_reference=paystack_ref,
-                shipping_address_id=shipping_address_id, **order_args, **order_fee,
-            )
-            db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
+                db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             return {
                 "transactionIds": txn_ids, "orderId": order_id, "reference": paystack_ref,
                 "authorizationUrl": initialized.get("authorization_url"),
@@ -2054,17 +2193,18 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
                     status_code=503,
                     detail={"error": "Payments are not configured. Set PAYSTACK_SECRET_KEY or enable DEMO_MODE."},
                 )
-            apply_credit(user["id"], gift_card, credit_cents)
-            for i, l in enumerate(allocated):
-                insert_cart_line(l, i, txn_ids, method, "pending", f"demo_{txn_ids[i]}", None,
-                                 promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
-            order_id = attach_checkout_order(
-                buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
-                method=method, status="processing", currency=currency,
-                total_cents=total_cents, payment_reference=txn_ids[0],
-                shipping_address_id=shipping_address_id, **order_args, **order_fee,
-            )
-            db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
+            with db.transaction():
+                apply_credit(user["id"], gift_card, credit_cents)
+                for i, l in enumerate(allocated):
+                    insert_cart_line(l, i, txn_ids, method, "pending", f"demo_{txn_ids[i]}", None,
+                                     promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
+                order_id = attach_checkout_order(
+                    buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
+                    method=method, status="processing", currency=currency,
+                    total_cents=total_cents, payment_reference=txn_ids[0],
+                    shipping_address_id=shipping_address_id, **order_args, **order_fee,
+                )
+                db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             return {"demo": True, "paid": True, "status": "pending", "transactionIds": txn_ids,
                     "orderId": order_id, "totalCents": total_cents, "creditCents": credit_cents,
                     "merchandiseCents": merchandise_cents, "shippingCents": shipping_cents,
@@ -2089,19 +2229,20 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
                 )
             except PaystackError as err:
                 raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
-            apply_credit(user["id"], gift_card, credit_cents)
-            for i, l in enumerate(allocated):
-                insert_cart_line(l, i, txn_ids, method, "awaiting_payment", paystack_ref, None,
-                                 promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
-            for each_id in txn_ids:
-                attach_bank_details(each_id, charge)
-            order_id = attach_checkout_order(
-                buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
-                method=method, status="awaiting_payment", currency=currency,
-                total_cents=total_cents, payment_reference=paystack_ref,
-                shipping_address_id=shipping_address_id, **order_args, **order_fee,
-            )
-            db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
+            with db.transaction():
+                apply_credit(user["id"], gift_card, credit_cents)
+                for i, l in enumerate(allocated):
+                    insert_cart_line(l, i, txn_ids, method, "awaiting_payment", paystack_ref, None,
+                                     promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
+                for each_id in txn_ids:
+                    attach_bank_details(each_id, charge)
+                order_id = attach_checkout_order(
+                    buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
+                    method=method, status="awaiting_payment", currency=currency,
+                    total_cents=total_cents, payment_reference=paystack_ref,
+                    shipping_address_id=shipping_address_id, **order_args, **order_fee,
+                )
+                db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             txn = db.get("SELECT * FROM transactions WHERE id = ?", (txn_ids[0],))
             return {"transactionIds": txn_ids, "orderId": order_id, "reference": paystack_ref,
                     "status": "awaiting_payment", "method": method,
@@ -2126,17 +2267,18 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             )
         except PaystackError as err:
             raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
-        apply_credit(user["id"], gift_card, credit_cents)
-        for i, l in enumerate(allocated):
-            insert_cart_line(l, i, txn_ids, method, "awaiting_payment", paystack_ref, None,
-                             promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
-        order_id = attach_checkout_order(
-            buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
-            method=method, status="awaiting_payment", currency=currency,
-            total_cents=total_cents, payment_reference=paystack_ref,
-            shipping_address_id=shipping_address_id, **order_args, **order_fee,
-        )
-        db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
+        with db.transaction():
+            apply_credit(user["id"], gift_card, credit_cents)
+            for i, l in enumerate(allocated):
+                insert_cart_line(l, i, txn_ids, method, "awaiting_payment", paystack_ref, None,
+                                 promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
+            order_id = attach_checkout_order(
+                buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
+                method=method, status="awaiting_payment", currency=currency,
+                total_cents=total_cents, payment_reference=paystack_ref,
+                shipping_address_id=shipping_address_id, **order_args, **order_fee,
+            )
+            db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
         return {
             "transactionIds": txn_ids, "orderId": order_id, "reference": paystack_ref,
             "accessCode": initialized.get("access_code"), "authorizationUrl": initialized.get("authorization_url"),
