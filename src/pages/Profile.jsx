@@ -18,7 +18,7 @@ import { useApp } from '../context';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useTranslation } from '../context/LanguageContext';
-import { formatDate, formatPrice, formatPhone, normalizeReview } from '../utils/helpers';
+import { formatDate, formatPrice, normalizeReview } from '../utils/helpers';
 import { AFRICAN_CURRENCIES, getCurrencySymbol, setDisplayCurrency } from '../utils/currency.js';
 import { categories } from '../services/api';
 import AddListing from './AddListing';
@@ -87,7 +87,7 @@ export default function Profile() {
     conversations, getSoldItems, getTotalRevenue,
     deleteTemplate, templates,
   } = useApp();
-  const { user: authUser, logout, updateProfile, changePassword, deleteAccount, resendVerification, listPasskeys, registerPasskey, removePasskey, phoneStatus, linkPhone, verifyPhoneLink, unlinkPhone } = useAuth();
+  const { user: authUser, logout, updateProfile, changePassword, deleteAccount, resendVerification, listPasskeys, registerPasskey, removePasskey } = useAuth();
   const { toggleTheme, setTheme } = useTheme();
   const { setLang } = useTranslation();
   const { addToast } = useToast();
@@ -229,12 +229,8 @@ export default function Profile() {
     }
   };
 
-  // --- Security: passkeys and phone number sign-in --------------------------
+  // --- Security: passkeys ---------------------------------------------------
   const [passkeys, setPasskeys] = useState([]);
-  const [phoneInfo, setPhoneInfo] = useState({ phone: '', phoneVerified: false, available: false });
-  const [phoneInput, setPhoneInput] = useState('');
-  const [phoneCode, setPhoneCode] = useState('');
-  const [phoneCodeSent, setPhoneCodeSent] = useState(false);
   const [securityBusy, setSecurityBusy] = useState(false);
 
   const [twoFactor, setTwoFactor] = useState({ enabled: false, backupCodesRemaining: 0, loading: true });
@@ -250,22 +246,17 @@ export default function Profile() {
   const [storeBannerUploading, setStoreBannerUploading] = useState(false);
 
   const loadSecurity = useCallback(async () => {
-    const [keys, phone, twoFactorStatus] = await Promise.all([
+    const [keys, twoFactorStatus] = await Promise.all([
       listPasskeys(),
-      phoneStatus(),
       api.auth.twoFactorStatus().catch(() => null),
     ]);
     if (keys.success) setPasskeys(keys.credentials);
-    if (phone.success) {
-      setPhoneInfo({ phone: phone.phone, phoneVerified: phone.phoneVerified, available: phone.available });
-      setPhoneInput(phone.phone || '');
-    }
     setTwoFactor({
       enabled: Boolean(twoFactorStatus?.enabled),
       backupCodesRemaining: twoFactorStatus?.backupCodesRemaining || 0,
       loading: false,
     });
-  }, [listPasskeys, phoneStatus]);
+  }, [listPasskeys]);
 
   useEffect(() => {
     if (showSettingsModal && settingsTab === 'security') loadSecurity();
@@ -292,65 +283,6 @@ export default function Profile() {
       const result = await removePasskey(id);
       if (result.success) {
         addToast('Passkey removed', 'success');
-        loadSecurity();
-      } else {
-        addToast(result.error, 'error');
-      }
-    } finally {
-      setSecurityBusy(false);
-    }
-  };
-
-  const handleSendPhoneCode = async () => {
-    if (!phoneInput.trim()) {
-      addToast('Enter a phone number', 'error');
-      return;
-    }
-    setSecurityBusy(true);
-    try {
-      const result = await linkPhone(phoneInput.trim());
-      if (result.success) {
-        setPhoneCodeSent(true);
-        if (result.devCode) {
-          setPhoneCode(result.devCode);
-          addToast(`Dev mode: your code is ${result.devCode}`, 'info');
-        } else {
-          addToast(result.message || 'Code sent', 'success');
-        }
-      } else {
-        addToast(result.error, 'error');
-      }
-    } finally {
-      setSecurityBusy(false);
-    }
-  };
-
-  const handleConfirmPhone = async () => {
-    setSecurityBusy(true);
-    try {
-      const result = await verifyPhoneLink(phoneInput.trim(), phoneCode.trim());
-      if (result.success) {
-        addToast('Phone number linked. You can now sign in with it.', 'success');
-        setPhoneCode('');
-        setPhoneCodeSent(false);
-        loadSecurity();
-      } else {
-        addToast(result.error, 'error');
-      }
-    } finally {
-      setSecurityBusy(false);
-    }
-  };
-
-  const handleUnlinkPhone = async () => {
-    setSecurityBusy(true);
-    try {
-      const result = await unlinkPhone();
-      if (result.success) {
-        addToast('Phone number removed', 'success');
-        setPhoneInput('');
-        setPhoneCode('');
-        setPhoneCodeSent(false);
         loadSecurity();
       } else {
         addToast(result.error, 'error');
@@ -878,7 +810,6 @@ export default function Profile() {
   const menuItems = [
     { icon: EditIcon, title: 'Edit Profile', subtitle: 'Update your information', action: 'edit' },
     { icon: ShieldIcon, title: 'Privacy & Security', subtitle: 'Manage your privacy settings', action: 'privacy' },
-    { icon: SettingsIcon, title: 'Settings', subtitle: 'App preferences', action: 'settings' },
     { icon: HelpIcon, title: 'Help & Support', subtitle: 'Get help with TradeHub', action: 'help' },
   ];
 
@@ -1889,74 +1820,6 @@ export default function Profile() {
               </button>
             )}
 
-            <div className="settings-group-title">Phone Number</div>
-            {phoneInfo.phoneVerified ? (
-              <>
-                <div className="setting-item">
-                  <div className="setting-icon"><BellIcon size={20} /></div>
-                  <div className="setting-text">
-                    <div className="setting-title">{formatPhone(phoneInfo.phone)}</div>
-                    <div className="setting-desc">You can sign in with this number.</div>
-                  </div>
-                  <button className="delete-search-btn" onClick={handleUnlinkPhone} disabled={securityBusy} aria-label="Remove phone number">
-                    <TrashIcon size={16} />
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                {!phoneInfo.available && (
-                  <div className="setting-item">
-                    <div className="setting-icon"><ShieldIcon size={20} /></div>
-                    <div className="setting-text">
-                      <div className="setting-title">Phone sign-in is not switched on</div>
-                      <div className="setting-desc">The admin needs to add an SMS provider key before numbers can be used to sign in.</div>
-                    </div>
-                  </div>
-                )}
-                <div className="form-group">
-                  <label htmlFor="security-phone">Phone number</label>
-                  <div className="input-wrapper">
-                    <input
-                      type="tel"
-                      id="security-phone"
-                      placeholder="0803 123 4567"
-                      value={phoneInput}
-                      onChange={(e) => setPhoneInput(e.target.value)}
-                      disabled={securityBusy || !phoneInfo.available}
-                    />
-                  </div>
-                </div>
-                {phoneCodeSent && (
-                  <div className="form-group">
-                    <label htmlFor="security-phone-code">Verification code</label>
-                    <div className="input-wrapper">
-                      <input
-                        type="text"
-                        id="security-phone-code"
-                        inputMode="numeric"
-                        maxLength={6}
-                        placeholder="6-digit code"
-                        value={phoneCode}
-                        onChange={(e) => setPhoneCode(e.target.value)}
-                        disabled={securityBusy}
-                      />
-                    </div>
-                    <button type="button" className="auth-link-btn" onClick={() => { setPhoneCodeSent(false); setPhoneCode(''); }}>
-                      Use a different number
-                    </button>
-                  </div>
-                )}
-                <button
-                  type="button"
-                  className="auth-passkey-btn"
-                  onClick={phoneCodeSent ? handleConfirmPhone : handleSendPhoneCode}
-                  disabled={securityBusy || !phoneInfo.available}
-                >
-                  {securityBusy ? <span className="loading-spinner"></span> : (phoneCodeSent ? 'Confirm number' : 'Send code')}
-                </button>
-              </>
-            )}
           </div>
         )}
 

@@ -43,6 +43,7 @@ export default function Payments() {
   const [wallet, setWallet] = useState(null);
   const [backendTransactions, setBackendTransactions] = useState(null);
   const [backendMethods, setBackendMethods] = useState(null);
+  const [paymentOptions, setPaymentOptions] = useState(null);
   const [payouts, setPayouts] = useState([]);
   const [myId, setMyId] = useState(null);
 
@@ -80,11 +81,12 @@ export default function Payments() {
   const refresh = useCallback(async () => {
     if (!isAuthenticated) return;
     try {
-      const [me, w, t, m, p, d] = await Promise.all([
+      const [me, w, t, m, o, p, d] = await Promise.all([
         api.auth.me(),
         api.payments.wallet(),
         api.payments.transactions('all'),
         api.payments.methods(),
+        api.payments.options().catch(() => ({ methods: [] })),
         api.payouts.list(),
         api.disputes.list().catch(() => ({ disputes: [] })),
       ]);
@@ -92,6 +94,7 @@ export default function Payments() {
       setWallet(w.wallet);
       setBackendTransactions(t.transactions);
       setBackendMethods(m.methods);
+      setPaymentOptions(o);
       setPayouts(p.payouts);
       setDisputes(d.disputes || []);
     } catch (err) {
@@ -128,6 +131,15 @@ export default function Payments() {
 
   const activeMethods = backendMethods ?? paymentMethods;
   const activeTransactions = backendTransactions ?? transactions;
+  const paymentGuide = [
+    { id: 'card', title: 'Cards', text: 'Pay instantly with Visa, Mastercard or Verve. International cards may include a processing surcharge.' },
+    { id: 'bank_transfer', title: 'Bank transfer', text: 'Get a dedicated account number for this order and pay from any bank app.' },
+    { id: 'mobile_money', title: 'Mobile money', text: 'Pay from MTN, Airtel or another supported mobile money wallet.' },
+    { id: 'gift_card', title: 'Gift cards & store credit', text: 'Apply a gift card or your TradeHub credit at checkout.' },
+  ].filter((item) => {
+    if (item.id === 'card') return true;
+    return (paymentOptions?.methods || []).some((m) => m.id === item.id && m.enabled !== false);
+  });
 
   const handleAddCard = async () => {
     if (!newCard.name.trim()) {
@@ -495,6 +507,22 @@ export default function Payments() {
               </div>
             </>
           )}
+        </section>
+
+        <section className="payments-section">
+          <div className="section-header">
+            <h2 className="section-title">How to Pay</h2>
+            <span className="section-subtitle">Cards, local rails and store credit</span>
+          </div>
+          <div className="payment-guide-grid">
+            {paymentGuide.map((item) => (
+              <button key={item.id} className="payment-guide-card" onClick={() => setActiveTab('home')}>
+                <span className="payment-guide-title">{item.title}</span>
+                <span className="payment-guide-text">{item.text}</span>
+                <span className="payment-guide-link">Browse items →</span>
+              </button>
+            ))}
+          </div>
         </section>
 
         <section className="payments-section">

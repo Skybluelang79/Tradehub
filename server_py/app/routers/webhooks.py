@@ -9,7 +9,7 @@ from .. import config, db, kyc_providers, orders_service, payment_providers
 from ..currencies import DEFAULT_CURRENCY
 from ..notifications import notify
 from ..paystack import to_minor_units, verify_paystack_webhook
-from .payments import refund_txn, refund_oversold, settle_awaiting_transactions
+from .payments import _expected_payment_minor_units, refund_txn, refund_oversold, settle_awaiting_transactions
 from .subscriptions import activate_plan, plan_id_for_code
 
 logger = logging.getLogger("tradehub")
@@ -30,23 +30,6 @@ def _plan_code_arg(data):
     if isinstance(plan_field, str):
         return plan_field
     return None
-
-
-def _expected_minor_for_reference(reference):
-    txns = db.all("SELECT amount, credit_cents, currency, order_id FROM transactions WHERE paystack_reference = ?", (reference,))
-    if not txns:
-        return None, None
-    currency = str(txns[0].get("currency") or DEFAULT_CURRENCY).upper()
-    if any(str(t.get("currency") or DEFAULT_CURRENCY).upper() != currency for t in txns):
-        return None, None
-    order_id = txns[0].get("order_id")
-    order = db.get("SELECT total_cents FROM orders WHERE id = ?", (order_id,)) if order_id else None
-    credit_total = sum(int(t.get("credit_cents") or 0) for t in txns)
-    if order is not None:
-        expected = int(order["total_cents"] or 0) - credit_total
-    else:
-        expected = sum(int(round(float(t["amount"]) * 100)) - int(t.get("credit_cents") or 0) for t in txns)
-    return max(0, expected), currency
 
 
 def _provider_reference(data):
@@ -124,16 +107,18 @@ def _handle_paystack_event(event_type, data):
             (reference,),
         )
         if txns:
-            expected_minor, expected_currency = _expected_minor_for_reference(reference)
-            paid_minor = data.get("amount")
-            paid_currency = str(data.get("currency") or "").upper()
+            expected_minor, expected_currency = _expected_payment_minor_units(txns)
             try:
-                paid_minor = int(paid_minor)
+                paid_minor = int(data.get("amount")) if data.get("amount") is not None else None
             except (TypeError, ValueError):
                 paid_minor = None
-            if expected_minor is not None and paid_minor is not None and paid_currency:
-                if paid_minor != expected_minor or paid_currency != expected_currency:
-                    raise RuntimeError("Paystack amount/currency mismatch for reference")
+            paid_currency = str(data.get("currency") or "").upper()
+            if expected_minor is None or paid_minor != expected_minor or paid_currency != expected_currency:
+                logger.error(
+                    "Paystack webhook amount/currency mismatch for %s (expected %s %s, got %s %s)",
+                    reference, expected_minor, expected_currency, paid_minor, paid_currency,
+                )
+                return
 
         won, lost = settle_awaiting_transactions(txns)
         for txn in won:
@@ -494,13 +479,21 @@ async def _provider_webhook(request: Request, provider_name):
         verified = provider.verify(reference)
         if not _provider_successful(verified):
             raise RuntimeError(f"{provider_name} payment not successful")
-        expected_minor, expected_currency = _expected_minor_for_reference(reference)
+        txns = db.all(
+            "SELECT * FROM transactions WHERE paystack_reference = ? AND status = 'awaiting_payment'",
+            (reference,),
+        )
+        expected_minor, expected_currency = _expected_payment_minor_units(txns)
         amount = verified.get("amount") if isinstance(verified, dict) else None
         currency = str((verified.get("currency") if isinstance(verified, dict) else None) or "").upper()
-        if expected_minor is not None and amount is not None and currency:
+        if expected_minor is None or amount is None or not currency:
+            raise RuntimeError("Provider amount/currency missing for reference")
+        try:
             paid_minor = int(round(float(amount) * 100))
-            if paid_minor != expected_minor or currency != expected_currency:
-                raise RuntimeError("Provider amount/currency mismatch for reference")
+        except (TypeError, ValueError):
+            raise RuntimeError("Provider amount invalid for reference")
+        if paid_minor != expected_minor or currency != expected_currency:
+            raise RuntimeError("Provider amount/currency mismatch for reference")
         result = _settle_provider_payment(provider_name, reference)
         with db.transaction():
             db.run(

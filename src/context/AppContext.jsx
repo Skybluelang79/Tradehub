@@ -444,11 +444,8 @@ const [items, setItems] = useState([]);
 
       const type = message.type || 'text';
       let preview = message.text;
-      if (type === 'file') {
-        const att = message.attachments && message.attachments.length > 0
-          ? message.attachments[0].filename
-          : 'Attachment';
-        preview = `📎 ${att}`;
+      if (message.attachments && message.attachments.length > 0) {
+        preview = `📎 ${message.attachments[0].filename || 'Attachment'}`;
       } else if (message.encrypted) {
         preview = '🔒 Encrypted message';
       } else if (type === 'call') {
@@ -765,8 +762,9 @@ const [items, setItems] = useState([]);
     const newMessage = {
       id: generateId(),
       senderId: currentUserId,
-      text: type === 'file' ? '' : (encryptionMeta ? '(encrypted)' : text),
+      text: type === 'file' ? '' : text,
       type,
+      channel: options.channel || 'main',
       time: new Date().toISOString(),
       read: false,
       delivered: false,
@@ -781,9 +779,8 @@ const [items, setItems] = useState([]);
     }));
 
     let preview = newMessage.text;
-    if (type === 'file') {
-      const att = (options.attachments || [])[0];
-      preview = `📎 ${att?.filename || 'Attachment'}`;
+    if ((options.attachments || []).length > 0) {
+      preview = `📎 ${options.attachments[0]?.filename || 'Attachment'}`;
     } else if (encryptionMeta) {
       preview = '🔒 Encrypted message';
     } else if (type === 'call') {

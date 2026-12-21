@@ -114,6 +114,8 @@ def test_paystack_webhook_signature_and_charge_success(monkeypatch):
         "event": "charge.success",
         "data": {
             "reference": ref,
+            "amount": 500000,
+            "currency": "NGN",
             "metadata": {"userId": buyer["id"], "plan": "premium"},
             "customer": {"email": buyer["email"], "email_token": "etok"},
             "subscription_code": "SUB_HOOK_1",

@@ -25,7 +25,7 @@ def _is_blocked(user_a, user_b):
 
 
 def _message_preview(msg_type, text, encrypted, attachments):
-    if msg_type == "file" and attachments:
+    if attachments:
         att = attachments[0]
         return f"📎 {att.get('filename') or 'Attachment'}"
     if msg_type == "call":
@@ -46,7 +46,7 @@ def _ensure_access(conversation_id, user_id):
 
 def _attachments_for(message_id):
     return db.all(
-        "SELECT id, kind, url, filename, mime, size FROM message_attachments "
+        "SELECT id, kind, url, filename, mime, size, encrypted FROM message_attachments "
         "WHERE message_id = ? ORDER BY created_at ASC",
         (message_id,),
     )
@@ -74,6 +74,7 @@ def _row_to_message(m):
         "sender_id": m["sender_id"],
         "text": m["text"],
         "type": m.get("type") or "text",
+        "channel": m.get("channel") or "main",
         "encrypted": bool(m.get("encrypted")),
         "ciphertext": m.get("ciphertext"),
         "iv": m.get("iv"),
@@ -251,20 +252,28 @@ def send_message(conversation_id: str, user: dict = Depends(require_user), body:
     ciphertext = body.get("ciphertext")
     iv = body.get("iv")
     msg_type = body.get("type") or "text"
+    channel = body.get("channel") or "main"
     attachments = body.get("attachments") or []
     reply_to = body.get("replyTo")
+
+    if channel not in ("main", "secure"):
+        raise HTTPException(status_code=400, detail={"error": "Unknown chat channel"})
+    if not isinstance(attachments, list):
+        raise HTTPException(status_code=400, detail={"error": "Invalid attachments"})
 
     is_file = msg_type == "file"
     is_call = msg_type == "call"
     has_cipher = isinstance(ciphertext, str) and bool(ciphertext) and isinstance(iv, str) and bool(iv)
 
+    if channel == "main" and attachments:
+        raise HTTPException(status_code=400, detail={"error": "Attachments are only allowed in secure chat"})
     if encrypted and not has_cipher:
         raise HTTPException(status_code=400, detail={"error": "Ciphertext and IV are required for encrypted messages"})
     if not is_call and not is_file and not (encrypted and has_cipher) and not (text or "").strip():
         raise HTTPException(status_code=400, detail={"error": "Message text required"})
-    if is_file and (not isinstance(attachments, list) or len(attachments) == 0):
+    if is_file and len(attachments) == 0:
         raise HTTPException(status_code=400, detail={"error": "Attachments required for file messages"})
-    if not isinstance(attachments, list) or len(attachments) > 6:
+    if len(attachments) > 6:
         raise HTTPException(status_code=400, detail={"error": "Too many attachments (max 6)"})
 
     conversation = _ensure_access(conversation_id, user["id"])
@@ -276,11 +285,11 @@ def send_message(conversation_id: str, user: dict = Depends(require_user), body:
         raise HTTPException(status_code=400, detail={"error": OFF_PLATFORM_MESSAGE})
     message_id = str(uuid.uuid4())
     db.run(
-        "INSERT INTO messages (id, conversation_id, sender_id, text, encrypted, ciphertext, iv, type, reply_to_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, conversation_id, sender_id, text, encrypted, ciphertext, iv, type, reply_to_id, channel) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             message_id, conversation_id, user["id"], "" if (is_file or encrypted) else trimmed,
-            1 if encrypted else 0, ciphertext or None, iv or None, msg_type, reply_to or None,
+            1 if encrypted else 0, ciphertext or None, iv or None, msg_type, reply_to or None, channel,
         ),
     )
 
@@ -289,13 +298,14 @@ def send_message(conversation_id: str, user: dict = Depends(require_user), body:
         if not url:
             continue
         db.run(
-            "INSERT INTO message_attachments (id, message_id, conversation_id, sender_id, kind, url, filename, mime, size) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO message_attachments (id, message_id, conversation_id, sender_id, kind, url, filename, mime, size, encrypted) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 str(uuid.uuid4()), message_id, conversation_id, user["id"],
                 att.get("kind") or "image", url,
                 att.get("filename") or "Attachment", att.get("mime") or "",
                 int(att.get("size") or 0),
+                1 if att.get("encrypted") else 0,
             ),
         )
 

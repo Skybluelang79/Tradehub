@@ -238,3 +238,51 @@ def test_encrypted_message_requires_ciphertext():
     )
     assert res.status_code == 400
     assert "Ciphertext and IV" in res.json()["error"]
+
+
+def test_main_channel_rejects_attachments():
+    res = client.post(
+        f"/api/chat/{conversation_id}/messages",
+        json={
+            "text": "see attached",
+            "attachments": [{"kind": "image", "url": "/uploads/plain.png"}],
+        },
+        headers=auth(BUYER_TOKEN),
+    )
+    assert res.status_code == 400
+    assert "secure chat" in res.json()["error"]
+
+
+def test_secure_channel_stores_encrypted_attachment():
+    res = client.post(
+        f"/api/chat/{conversation_id}/messages",
+        json={
+            "type": "file",
+            "channel": "secure",
+            "attachments": [
+                {
+                    "kind": "image",
+                    "url": "/uploads/encrypted-blob.bin",
+                    "filename": "photo.png",
+                    "mime": "image/png",
+                    "size": 123,
+                    "encrypted": True,
+                }
+            ],
+        },
+        headers=auth(BUYER_TOKEN),
+    )
+    assert res.status_code == 201, res.text
+    message = res.json()["message"]
+    assert message["channel"] == "secure"
+    assert message["attachments"][0]["filename"] == "photo.png"
+    assert message["attachments"][0]["encrypted"] == 1
+    row = db.get(
+        "SELECT channel FROM messages WHERE id = ?", (message["id"],)
+    )
+    assert row["channel"] == "secure"
+    att = db.get(
+        "SELECT encrypted FROM message_attachments WHERE message_id = ?",
+        (message["id"],),
+    )
+    assert att["encrypted"] == 1

@@ -1,13 +1,11 @@
-import json
 import logging
 import uuid
 from datetime import timedelta
 from urllib.parse import quote
 
-import jwt
 from fastapi import APIRouter, Body, Depends, HTTPException
 
-from .. import config, db, email as mailer, security, totp
+from .. import config, db, email as mailer, security, two_factor
 from ..deps import require_user
 from ..referrals import apply_referral
 from ..validation import EMAIL_RE, username_error, raise_validation
@@ -17,32 +15,6 @@ logger = logging.getLogger("tradehub")
 router = APIRouter()
 
 LOGIN_PROFILE = "id, name, username, email, avatar, bio, phone, verified, rating, review_count, created_at"
-
-def _issue_session(user):
-    return {
-        "token": security.generate_token(user["id"], isAdmin=bool(user.get("is_admin"))),
-        "refreshToken": security.generate_refresh_token(user["id"]),
-        "user": {k: user.get(k) for k in LOGIN_PROFILE.split(", ") if k in user} | {"id": user["id"], "email": user.get("email"), "name": user.get("name"), "avatar": user.get("avatar", ""), "verified": user.get("verified", 0), "rating": user.get("rating", 0), "review_count": user.get("review_count", 0), "created_at": user.get("created_at")},
-    }
-
-
-def _consume_second_factor(user, code):
-    secret = user.get("two_factor_secret") or ""
-    if secret and totp.verify_totp(secret, code):
-        return True
-    remaining = totp.consume_backup_code(user.get("two_factor_backup_codes") or "[]", code)
-    if remaining is None:
-        return False
-    db.run("UPDATE users SET two_factor_backup_codes = ?, updated_at = datetime('now') WHERE id = ?", (json.dumps(remaining), user["id"]))
-    return True
-
-def _require_2fa(user, code):
-    if not user.get("two_factor_enabled"):
-        return True
-    if not code:
-        return False
-    return _consume_second_factor(user, code)
-
 
 
 def _iso(delta):
@@ -79,8 +51,6 @@ def signup(body: dict = Body(...)):
 
     if db.get("SELECT id FROM users WHERE email = ?", (email,)):
         raise HTTPException(status_code=409, detail={"error": "Email already registered"})
-    if username and db.get("SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (username,)):
-        raise HTTPException(status_code=409, detail={"error": "Username already taken"})
 
     user_id = str(uuid.uuid4())
     avatar = f"https://api.dicebear.com/7.x/avataaars/svg?seed={quote(name, safe='')}"
@@ -140,16 +110,140 @@ def login(body: dict = Body(...)):
     if user["status"] == "suspended":
         raise HTTPException(status_code=403, detail={"error": "Your account has been suspended", "reason": user.get("banned_reason", "")})
 
-    if user.get("two_factor_enabled"):
-        challenge_token = jwt.encode(
-            {"userId": user["id"], "purpose": "2fa_login", "exp": int(__import__('time').time()) + 300},
-            config.JWT_SECRET,
-            algorithm="HS256",
-        )
-        return {"twoFactorRequired": True, "challengeToken": challenge_token}
+    gate = two_factor.login_gate(user)
+    if gate:
+        return gate
+    return _session_payload(user)
 
-    user.pop("password", None)
-    return _issue_session(user)
+
+def _session_payload(user):
+    token = security.generate_token(user["id"])
+    refresh_token = security.generate_refresh_token(user["id"])
+    safe_user = two_factor.strip_secrets(dict(user))
+    return {"token": token, "refreshToken": refresh_token, "user": safe_user}
+
+
+def _challenge_user(token, purpose):
+    user_id = two_factor.decode_challenge(token, purpose)
+    if not user_id:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "Your verification session expired. Please sign in again."},
+        )
+    user = db.get("SELECT * FROM users WHERE id = ?", (user_id,))
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "Your verification session expired. Please sign in again."},
+        )
+    if user["status"] == "banned":
+        raise HTTPException(status_code=403, detail={"error": "Your account has been banned", "reason": user.get("banned_reason", "")})
+    if user["status"] == "suspended":
+        raise HTTPException(status_code=403, detail={"error": "Your account has been suspended", "reason": user.get("banned_reason", "")})
+    return user
+
+
+@router.post("/2fa/verify-login")
+def verify_two_factor_login(body: dict = Body(...)):
+    user = _challenge_user(body.get("challengeToken"), two_factor.USER_LOGIN_PURPOSE)
+    code = (body.get("code") or "").strip()
+    if not user["two_factor_enabled"]:
+        return _session_payload(user)
+    if not code:
+        raise HTTPException(status_code=400, detail={"error": "Enter your authentication code"})
+    if not two_factor.consume_code(user, code):
+        raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
+    return _session_payload(user)
+
+
+@router.post("/2fa/request-email")
+def request_two_factor_email(body: dict = Body(...)):
+    user = _challenge_user(body.get("challengeToken"), two_factor.USER_LOGIN_PURPOSE)
+    if not user["two_factor_enabled"]:
+        raise HTTPException(status_code=400, detail={"error": "Two-factor authentication is not enabled"})
+    result = two_factor.issue_email_code(user)
+    if result is None:
+        raise HTTPException(status_code=503, detail={"error": "Email verification is not available right now"})
+    payload = {"message": "We emailed you a 6-digit code"}
+    if result.get("devCode"):
+        payload["devCode"] = result["devCode"]
+    return payload
+
+
+@router.post("/2fa/enroll-setup")
+def enroll_setup(body: dict = Body(...)):
+    user = _challenge_user(body.get("enrollToken"), two_factor.USER_ENROLL_PURPOSE)
+    try:
+        return two_factor.start_setup(user)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail={"error": str(err)})
+
+
+@router.post("/2fa/enroll-confirm")
+def enroll_confirm(body: dict = Body(...)):
+    user = _challenge_user(body.get("enrollToken"), two_factor.USER_ENROLL_PURPOSE)
+    code = (body.get("code") or "").strip()
+    if not code:
+        raise HTTPException(status_code=400, detail={"error": "Enter your authentication code"})
+    try:
+        result = two_factor.enable(user["id"], code)
+    except ValueError as err:
+        raise HTTPException(status_code=401, detail={"error": str(err)})
+    user = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
+    payload = _session_payload(user)
+    payload["backupCodes"] = result["backupCodes"]
+    return payload
+
+
+@router.get("/2fa/status")
+def two_factor_status(user: dict = Depends(require_user)):
+    row = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
+    return two_factor.status(row)
+
+
+@router.post("/2fa/setup")
+def two_factor_setup(user: dict = Depends(require_user)):
+    row = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
+    try:
+        return two_factor.start_setup(row)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail={"error": str(err)})
+
+
+@router.post("/2fa/enable")
+def two_factor_enable(user: dict = Depends(require_user), body: dict = Body(...)):
+    code = (body.get("code") or "").strip()
+    if not code:
+        raise HTTPException(status_code=400, detail={"error": "Enter your authentication code"})
+    try:
+        return two_factor.enable(user["id"], code)
+    except ValueError as err:
+        raise HTTPException(status_code=401, detail={"error": str(err)})
+
+
+@router.post("/2fa/disable")
+def two_factor_disable(user: dict = Depends(require_user), body: dict = Body(...)):
+    row = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
+    if not two_factor.user_enabled(row):
+        raise HTTPException(status_code=400, detail={"error": "Two-factor authentication is not enabled"})
+    if not two_factor.verify_password(row, body.get("password") or ""):
+        raise HTTPException(status_code=401, detail={"error": "Incorrect password"})
+    if not two_factor.consume_code(row, (body.get("code") or "").strip()):
+        raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
+    two_factor.disable(user["id"])
+    return {"success": True, "enabled": False}
+
+
+@router.post("/2fa/backup-codes")
+def two_factor_backup_codes(user: dict = Depends(require_user), body: dict = Body(...)):
+    row = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
+    if not two_factor.user_enabled(row):
+        raise HTTPException(status_code=400, detail={"error": "Two-factor authentication is not enabled"})
+    if not two_factor.verify_password(row, body.get("password") or ""):
+        raise HTTPException(status_code=401, detail={"error": "Incorrect password"})
+    if not two_factor.consume_code(row, (body.get("code") or "").strip()):
+        raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
+    return {"backupCodes": two_factor.regenerate_backup_codes(user["id"])}
 
 
 @router.post("/refresh")
@@ -171,18 +265,15 @@ def refresh(body: dict = Body(...)):
             raise HTTPException(status_code=403, detail={"error": "Your account has been banned"})
         if stored["status"] == "suspended":
             raise HTTPException(status_code=403, detail={"error": "Your account has been suspended"})
-
-        revoked = db.run(
+        claim = db.run(
             "UPDATE refresh_tokens SET revoked = 1 WHERE id = ? AND revoked = 0",
             (stored["id"],),
         )
-        if not revoked.get("changes"):
+        if not claim.get("changes"):
             raise HTTPException(status_code=401, detail={"error": "Invalid or expired refresh token"})
-
-        return {
-            "token": security.generate_token(stored["user_id"]),
-            "refreshToken": security.generate_refresh_token(stored["user_id"]),
-        }
+        access_token = security.generate_token(stored["user_id"])
+        new_refresh = security.generate_refresh_token(stored["user_id"])
+    return {"token": access_token, "refreshToken": new_refresh}
 
 
 @router.post("/logout")
@@ -231,7 +322,7 @@ def update_me(user: dict = Depends(require_user), body: dict = Body(...)):
     updates = []
     params = []
 
-    for field in ("name", "username", "bio", "avatar"):
+    for field in ("name", "username", "bio", "phone", "avatar"):
         if field in body:
             value = body[field]
             if field == "username":
@@ -279,8 +370,11 @@ def change_password(user: dict = Depends(require_user), body: dict = Body(...)):
     if not security.verify_password(current, stored["password"]):
         raise HTTPException(status_code=401, detail={"error": "Current password is incorrect"})
 
-    db.run("UPDATE users SET password = ?, updated_at = datetime('now') WHERE id = ?", (security.hash_password(new_password), user["id"]))
-    return {"message": "Password updated"}
+    db.run("UPDATE users SET password = ?, token_version = COALESCE(token_version, 0) + 1, updated_at = datetime('now') WHERE id = ?", (security.hash_password(new_password), user["id"]))
+    db.run("UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?", (user["id"],))
+    token = security.generate_token(user["id"])
+    refresh_token = security.generate_refresh_token(user["id"])
+    return {"message": "Password updated", "token": token, "refreshToken": refresh_token}
 
 
 @router.post("/forgot-password")
@@ -326,8 +420,11 @@ def reset_password(body: dict = Body(...)):
     if not reset:
         raise HTTPException(status_code=400, detail={"error": "Invalid or expired reset token"})
 
-    db.run('UPDATE users SET password = ?, updated_at = datetime("now") WHERE email = ?', (security.hash_password(new_password), reset["email"]))
+    db.run('UPDATE users SET password = ?, token_version = COALESCE(token_version, 0) + 1, updated_at = datetime("now") WHERE email = ?', (security.hash_password(new_password), reset["email"]))
     db.run("UPDATE password_resets SET used = 1 WHERE id = ?", (reset["id"],))
+    target = db.get("SELECT id FROM users WHERE email = ?", (reset["email"],))
+    if target:
+        db.run("UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?", (target["id"],))
     return {"message": "Password reset successfully"}
 
 
@@ -452,90 +549,3 @@ def get_profile(user_id: str):
         (user_id,),
     )
     return {"user": user, "stats": stats}
-
-@router.post("/2fa/verify-login")
-def verify_2fa_login(body: dict = Body(...)):
-    challenge_token = body.get("challengeToken")
-    code = body.get("code")
-    if not challenge_token or not code:
-        raise HTTPException(status_code=400, detail={"error": "Challenge token and code are required"})
-    try:
-        decoded = security.decode_token(challenge_token)
-    except Exception:
-        raise HTTPException(status_code=401, detail={"error": "Your sign-in session expired. Please log in again."})
-    if decoded.get("purpose") != "2fa_login":
-        raise HTTPException(status_code=401, detail={"error": "Invalid sign-in challenge"})
-    user = db.get("SELECT * FROM users WHERE id = ?", (decoded.get("userId"),))
-    if not user or not user.get("two_factor_enabled"):
-        raise HTTPException(status_code=401, detail={"error": "Two-factor authentication is not enabled for this account"})
-    if user.get("status") in ("banned", "suspended"):
-        raise HTTPException(status_code=403, detail={"error": "Your account is not available", "reason": user.get("banned_reason", "")})
-    if not _consume_second_factor(user, code):
-        raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
-    return _issue_session(user)
-
-
-@router.get("/2fa/status")
-def two_factor_status(user: dict = Depends(require_user)):
-    row = db.get("SELECT two_factor_enabled, two_factor_backup_codes FROM users WHERE id = ?", (user["id"],))
-    remaining = 0
-    try:
-        remaining = len(json.loads(row.get("two_factor_backup_codes") or "[]"))
-    except Exception:
-        remaining = 0
-    return {"enabled": bool(row and row.get("two_factor_enabled")), "backupCodesRemaining": remaining}
-
-
-@router.post("/2fa/setup")
-def two_factor_setup(user: dict = Depends(require_user)):
-    row = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
-    if row.get("two_factor_enabled"):
-        raise HTTPException(status_code=400, detail={"error": "Two-factor authentication is already enabled"})
-    secret = totp.generate_secret()
-    db.run("UPDATE users SET two_factor_secret = ?, updated_at = datetime('now') WHERE id = ?", (secret, user["id"]))
-    return {"secret": secret, "otpauthUrl": totp.otpauth_url(secret, row.get("email") or row.get("username") or row.get("name")), "issuer": "TradeHub"}
-
-
-@router.post("/2fa/enable")
-def two_factor_enable(user: dict = Depends(require_user), body: dict = Body(...)):
-    row = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
-    if row.get("two_factor_enabled"):
-        raise HTTPException(status_code=400, detail={"error": "Two-factor authentication is already enabled"})
-    if not row.get("two_factor_secret"):
-        raise HTTPException(status_code=400, detail={"error": "Start two-factor setup first"})
-    if not totp.verify_totp(row["two_factor_secret"], body.get("code")):
-        raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
-    codes = totp.generate_backup_codes()
-    db.run("UPDATE users SET two_factor_enabled = 1, two_factor_backup_codes = ?, updated_at = datetime('now') WHERE id = ?", (json.dumps(codes["hashed"]), user["id"]))
-    return {"enabled": True, "backupCodes": codes["plain"]}
-
-
-@router.post("/2fa/disable")
-def two_factor_disable(user: dict = Depends(require_user), body: dict = Body(...)):
-    password = body.get("password")
-    code = body.get("code")
-    if not password:
-        raise HTTPException(status_code=400, detail={"error": "Password is required"})
-    row = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
-    if not security.verify_password(password, row["password"]):
-        raise HTTPException(status_code=401, detail={"error": "Password is incorrect"})
-    if not _require_2fa(row, code):
-        raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
-    db.run("UPDATE users SET two_factor_enabled = 0, two_factor_secret = '', two_factor_backup_codes = '[]', updated_at = datetime('now') WHERE id = ?", (user["id"],))
-    return {"enabled": False}
-
-
-@router.post("/2fa/backup-codes")
-def two_factor_backup_codes(user: dict = Depends(require_user), body: dict = Body(...)):
-    password = body.get("password")
-    code = body.get("code")
-    if not password:
-        raise HTTPException(status_code=400, detail={"error": "Password is required"})
-    row = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
-    if not security.verify_password(password, row["password"]):
-        raise HTTPException(status_code=401, detail={"error": "Password is incorrect"})
-    if not _require_2fa(row, code):
-        raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
-    codes = totp.generate_backup_codes()
-    db.run("UPDATE users SET two_factor_backup_codes = ?, updated_at = datetime('now') WHERE id = ?", (json.dumps(codes["hashed"]), user["id"]))
-    return {"backupCodes": codes["plain"]}

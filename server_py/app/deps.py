@@ -4,7 +4,8 @@ from . import db, security
 
 USER_SELECT = (
     "id, name, username, email, avatar, bio, phone, verified, rating, review_count, "
-    "location_lat, location_lng, location_address, status, is_admin AS isAdmin, created_at"
+    "location_lat, location_lng, location_address, status, is_admin AS isAdmin, "
+    "token_version, created_at"
 )
 
 
@@ -30,6 +31,8 @@ def current_user(token: str) -> dict:
         raise HTTPException(status_code=403, detail={"error": "Your account has been banned"})
     if user["status"] == "suspended":
         raise HTTPException(status_code=403, detail={"error": "Your account has been suspended"})
+    if int(user.get("token_version") or 0) != int(decoded.get("tokenVersion") or 0):
+        raise HTTPException(status_code=403, detail={"error": "Session has been revoked, please sign in again"})
     return user
 
 

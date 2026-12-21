@@ -5,7 +5,7 @@ import uuid
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
-from .. import config, db
+from .. import config, db, two_factor
 from ..deps import require_admin, require_user
 from ..notifications import notify
 from ..paystack import PaystackError, is_paystack_configured, paystack
@@ -94,26 +94,40 @@ def request_payout(user: dict = Depends(require_user), body: dict = Body(...)):
     if net_amount < 100:
         raise HTTPException(status_code=400, detail={"error": "Amount too small after instant payout fee"})
 
-    wallet = _get_wallet(user["id"])
-    if wallet["available_cents"] < amount:
-        raise HTTPException(status_code=400, detail={"error": "Insufficient available balance"})
+    user_row = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
+    if two_factor.user_enabled(user_row):
+        code = (body.get("twoFactorCode") or "").strip()
+        if not code:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "Two-factor authentication is required for payouts", "code": "2fa_required"},
+            )
+        if not two_factor.consume_code(user_row, code):
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "Invalid two-factor code", "code": "invalid_2fa"},
+            )
 
-    db.run(
-        "UPDATE wallets SET available_cents = available_cents - ?, pending_cents = pending_cents + ?, "
-        "updated_at = datetime('now') WHERE user_id = ?",
-        (amount, amount, user["id"]),
-    )
+    with db.transaction():
+        _get_wallet(user["id"])
+        claim = db.run(
+            "UPDATE wallets SET available_cents = available_cents - ?, pending_cents = pending_cents + ?, "
+            "updated_at = datetime('now') WHERE user_id = ? AND available_cents >= ?",
+            (amount, amount, user["id"], amount),
+        )
+        if not claim.get("changes"):
+            raise HTTPException(status_code=400, detail={"error": "Insufficient available balance"})
 
-    payout_id = str(uuid.uuid4())
-    details_out = {**details, "instant": instant, "feeCents": fee_cents, "netAmountCents": net_amount}
-    db.run(
-        "INSERT INTO payouts (id, user_id, amount_cents, net_amount_cents, fee_cents, instant, method, method_details, status, currency) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
-        (
-            payout_id, user["id"], amount, net_amount, fee_cents, 1 if instant else 0,
-            method, json.dumps(details_out), body.get("currency") or config.PAYSTACK_CURRENCY or "NGN",
-        ),
-    )
+        payout_id = str(uuid.uuid4())
+        details_out = {**details, "instant": instant, "feeCents": fee_cents, "netAmountCents": net_amount}
+        db.run(
+            "INSERT INTO payouts (id, user_id, amount_cents, net_amount_cents, fee_cents, instant, method, method_details, status, currency) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+            (
+                payout_id, user["id"], amount, net_amount, fee_cents, 1 if instant else 0,
+                method, json.dumps(details_out), body.get("currency") or config.PAYSTACK_CURRENCY or "NGN",
+            ),
+        )
     payout = db.get("SELECT * FROM payouts WHERE id = ?", (payout_id,))
 
     if instant and is_paystack_configured() and method == "bank" and details.get("accountNumber") and (details.get("bankCode") or details.get("bankName")):
@@ -151,20 +165,23 @@ def list_all_payouts(user: dict = Depends(require_admin)):
 
 @router.post("/{payout_id}/cancel")
 def cancel_payout(payout_id: str, user: dict = Depends(require_user)):
-    payout = db.get(
-        "SELECT * FROM payouts WHERE id = ? AND user_id = ?", (payout_id, user["id"])
-    )
-    if not payout:
-        raise HTTPException(status_code=404, detail={"error": "Payout not found"})
-    if payout["status"] != "pending":
-        raise HTTPException(status_code=400, detail={"error": "Only pending payouts can be cancelled"})
-
-    db.run("UPDATE payouts SET status = 'cancelled' WHERE id = ?", (payout["id"],))
-    db.run(
-        "UPDATE wallets SET available_cents = available_cents + ?, pending_cents = pending_cents - ?, "
-        "updated_at = datetime('now') WHERE user_id = ?",
-        (_net_amount_cents(payout), payout["amount_cents"], payout["user_id"]),
-    )
+    with db.transaction():
+        payout = db.get(
+            "SELECT * FROM payouts WHERE id = ? AND user_id = ?", (payout_id, user["id"])
+        )
+        if not payout:
+            raise HTTPException(status_code=404, detail={"error": "Payout not found"})
+        claim = db.run(
+            "UPDATE payouts SET status = 'cancelled' WHERE id = ? AND status = 'pending'",
+            (payout["id"],),
+        )
+        if not claim.get("changes"):
+            raise HTTPException(status_code=400, detail={"error": "Only pending payouts can be cancelled"})
+        db.run(
+            "UPDATE wallets SET available_cents = available_cents + ?, pending_cents = pending_cents - ?, "
+            "updated_at = datetime('now') WHERE user_id = ?",
+            (_net_amount_cents(payout), payout["amount_cents"], payout["user_id"]),
+        )
     return {"success": True}
 
 
@@ -173,40 +190,52 @@ def update_payout_status(payout_id: str, user: dict = Depends(require_admin), bo
     status = body.get("status")
     notes = body.get("notes", "")
 
-    payout = db.get("SELECT * FROM payouts WHERE id = ?", (payout_id,))
-    if not payout:
-        raise HTTPException(status_code=404, detail={"error": "Payout not found"})
     if status not in ("approved", "completed", "rejected"):
         raise HTTPException(status_code=400, detail={"error": "Invalid status"})
 
-    if status == "rejected" and payout["status"] != "rejected":
-        db.run(
-            "UPDATE wallets SET available_cents = available_cents + ?, pending_cents = pending_cents - ?, "
-            "updated_at = datetime('now') WHERE user_id = ?",
-            (_net_amount_cents(payout), payout["amount_cents"], payout["user_id"]),
-        )
-        notify(
-            payout["user_id"],
-            "payment",
-            "Payout Rejected",
-            f"Your payout of \u20a6{_net_amount_cents(payout) / 100:.2f} was rejected.",
-        )
-    if status == "completed":
-        db.run(
-            "UPDATE wallets SET pending_cents = pending_cents - ?, updated_at = datetime('now') WHERE user_id = ?",
-            (payout["amount_cents"], payout["user_id"]),
-        )
-        notify(
-            payout["user_id"],
-            "payment",
-            "Payout Sent",
-            f"Your payout of \u20a6{_net_amount_cents(payout) / 100:.2f} has been sent.",
-        )
+    with db.transaction():
+        payout = db.get("SELECT * FROM payouts WHERE id = ?", (payout_id,))
+        if not payout:
+            raise HTTPException(status_code=404, detail={"error": "Payout not found"})
 
-    db.run(
-        "UPDATE payouts SET status = ?, admin_notes = ?, processed_at = datetime('now') WHERE id = ?",
-        (status, notes, payout["id"]),
-    )
+        if payout["status"] == status:
+            db.run(
+                "UPDATE payouts SET admin_notes = ?, processed_at = datetime('now') WHERE id = ?",
+                (notes, payout["id"]),
+            )
+            return {"success": True, "payout": db.get("SELECT * FROM payouts WHERE id = ?", (payout["id"],))}
+
+        claim = db.run(
+            "UPDATE payouts SET status = ?, admin_notes = ?, processed_at = datetime('now') "
+            "WHERE id = ? AND status = ?",
+            (status, notes, payout["id"], payout["status"]),
+        )
+        if not claim.get("changes"):
+            raise HTTPException(status_code=409, detail={"error": "Payout status changed, please retry"})
+
+        if status == "rejected":
+            db.run(
+                "UPDATE wallets SET available_cents = available_cents + ?, pending_cents = pending_cents - ?, "
+                "updated_at = datetime('now') WHERE user_id = ?",
+                (_net_amount_cents(payout), payout["amount_cents"], payout["user_id"]),
+            )
+            notify(
+                payout["user_id"],
+                "payment",
+                "Payout Rejected",
+                f"Your payout of \u20a6{_net_amount_cents(payout) / 100:.2f} was rejected.",
+            )
+        if status == "completed":
+            db.run(
+                "UPDATE wallets SET pending_cents = pending_cents - ?, updated_at = datetime('now') WHERE user_id = ?",
+                (payout["amount_cents"], payout["user_id"]),
+            )
+            notify(
+                payout["user_id"],
+                "payment",
+                "Payout Sent",
+                f"Your payout of \u20a6{_net_amount_cents(payout) / 100:.2f} has been sent.",
+            )
     return {"success": True, "payout": db.get("SELECT * FROM payouts WHERE id = ?", (payout["id"],))}
 
 

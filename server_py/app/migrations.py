@@ -94,6 +94,10 @@ def seed_platform_settings():
         "support_email": "support@tradehub.app",
         "maintenance_mode": "0",
         "platform_fee_percent": "10",
+        "gift_card_fee_percent_basic": "2",
+        "gift_card_fee_percent_premium": "1.5",
+        "international_card_fee_percent": "3.9",
+        "fx_spread_percent": "2",
         "tax_percent": "0",
         "tax_label": "VAT",
         "tax_inclusive": "0",
@@ -214,6 +218,7 @@ def apply():
     ensure_column("order_items", "item_image", "TEXT DEFAULT ''")
     ensure_column("shipments", "updated_at", "TEXT DEFAULT (datetime('now'))")
     ensure_column("users", "status", "TEXT DEFAULT 'active'")
+    ensure_column("users", "token_version", "INTEGER DEFAULT 0")
     ensure_column("users", "username", "TEXT DEFAULT ''")
     ensure_column("users", "banned_reason", "TEXT DEFAULT ''")
     ensure_column("transactions", "promo_code", "TEXT DEFAULT ''")
@@ -321,8 +326,14 @@ def apply():
     ensure_column("messages", "delivered", "INTEGER DEFAULT 0")
     ensure_column("messages", "reply_to_id", "TEXT")
     ensure_column("messages", "deleted_for_sender", "INTEGER DEFAULT 0")
+    ensure_column("messages", "channel", "TEXT DEFAULT 'main'")
+    ensure_column("message_attachments", "encrypted", "INTEGER DEFAULT 0")
     ensure_column("conversations", "is_secure", "INTEGER DEFAULT 0")
     ensure_column("users", "phone_verified", "INTEGER DEFAULT 0")
+    ensure_column("users", "two_factor_enabled", "INTEGER DEFAULT 0")
+    ensure_column("users", "two_factor_secret", "TEXT DEFAULT ''")
+    ensure_column("users", "two_factor_backup_codes", "TEXT DEFAULT '[]'")
+    ensure_column("users", "two_factor_email_enabled", "INTEGER DEFAULT 1")
 
     ensure_column("support_tickets", "context", "TEXT DEFAULT 'general'")
     ensure_column("support_tickets", "handoff", "INTEGER DEFAULT 0")

@@ -5,7 +5,7 @@ import uuid
 import httpx
 from fastapi import APIRouter, Body, HTTPException
 
-from .. import db, security
+from .. import db, security, two_factor
 
 logger = logging.getLogger("tradehub")
 
@@ -108,6 +108,11 @@ def social_login(body: dict = Body(...)):
     profile = _provider_profile(provider, token)
     if not profile["email"]:
         raise HTTPException(status_code=401, detail={"error": "Email is required from social provider"})
+    if not profile.get("verified"):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Your email is not verified with the social provider"},
+        )
 
     user = db.get("SELECT * FROM users WHERE email = ?", (profile["email"],))
     if not user:
@@ -125,7 +130,10 @@ def social_login(body: dict = Body(...)):
     if user["status"] == "suspended":
         raise HTTPException(status_code=403, detail={"error": "Your account has been suspended", "reason": user.get("banned_reason") or ""})
 
+    gate = two_factor.login_gate(user)
+    if gate:
+        return gate
     token_out = security.generate_token(user["id"])
     refresh_token = security.generate_refresh_token(user["id"])
-    user.pop("password", None)
+    two_factor.strip_secrets(user)
     return {"token": token_out, "refreshToken": refresh_token, "user": user}

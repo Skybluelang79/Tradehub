@@ -48,6 +48,10 @@ async function request(path, options = {}) {
       localStorage.removeItem('tradehub_admin_token');
       window.dispatchEvent(new CustomEvent('adminSessionExpired'));
     }
+    if (!options.asAdmin && !options.skipAuthHandling && res.status === 401 && token) {
+      setToken(null);
+      window.dispatchEvent(new CustomEvent('authSessionExpired'));
+    }
     const error = new Error((data && data.error) || `Request failed: ${res.status}`);
     error.status = res.status;
     error.code = data?.code;
@@ -130,6 +134,9 @@ export const api = {
     twoFactorEnable: (code) => request('/auth/2fa/enable', { method: 'POST', body: JSON.stringify({ code }) }),
     twoFactorDisable: (data) => request('/auth/2fa/disable', { method: 'POST', body: JSON.stringify(data) }),
     twoFactorBackupCodes: (data) => request('/auth/2fa/backup-codes', { method: 'POST', body: JSON.stringify(data) }),
+    twoFactorRequestEmail: (data) => request('/auth/2fa/request-email', { method: 'POST', body: JSON.stringify(data) }),
+    twoFactorEnrollSetup: (data) => request('/auth/2fa/enroll-setup', { method: 'POST', body: JSON.stringify(data) }),
+    twoFactorEnrollConfirm: (data) => request('/auth/2fa/enroll-confirm', { method: 'POST', body: JSON.stringify(data) }),
     getStore: () => request('/auth/store'),
     updateStore: (data) => request('/auth/store', { method: 'PUT', body: JSON.stringify(data) }),
   },
@@ -188,6 +195,7 @@ export const api = {
       body: JSON.stringify({
         text: options.encrypted ? '' : text,
         type: options.type || 'text',
+        channel: options.channel || 'main',
         encrypted: !!options.encrypted,
         ciphertext: options.ciphertext || null,
         iv: options.iv || null,
@@ -420,6 +428,12 @@ export const api = {
 
   admin: {
     login: (data) => request('/admin/login', { method: 'POST', body: JSON.stringify(data) }),
+    verifyTwoFactor: (data) => request('/admin/2fa/verify-login', { method: 'POST', body: JSON.stringify(data) }),
+    requestTwoFactorEmail: (data) => request('/admin/2fa/request-email', { method: 'POST', body: JSON.stringify(data) }),
+    twoFactorSetup: (data) => request('/admin/2fa/setup', { method: 'POST', body: JSON.stringify(data) }),
+    twoFactorEnable: (data) => request('/admin/2fa/enable', { method: 'POST', body: JSON.stringify(data) }),
+    twoFactorStatus: () => adminRequest('/admin/2fa/status'),
+    twoFactorDisable: (data) => adminRequest('/admin/2fa/disable', { method: 'POST', body: JSON.stringify(data) }),
     dashboard: () => adminRequest('/admin/dashboard'),
     users: (params = {}) => adminRequest(`/admin/users?${new URLSearchParams(params).toString()}`),
     userDetail: (id) => adminRequest(`/admin/users/${id}`),

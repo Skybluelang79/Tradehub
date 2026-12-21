@@ -4,7 +4,6 @@ import { Avatar } from '../components/ui';
 import { useToast } from '../components/ui/Toast';
 import { ArrowLeftIcon, SendIcon, ShieldIcon } from '../components/ui/Icons';
 import EncryptionBadge from '../components/features/EncryptionBadge';
-import EmojiPicker from '../components/ui/EmojiPicker';
 import { useApp } from '../context';
 import { useAuth } from '../context/AuthContext';
 import { useEncryption } from '../context/EncryptionContext';
@@ -13,25 +12,10 @@ import { onCallState as watchCallState, initiateCall } from '../services/webrtc'
 import CallOverlay from '../components/window/CallOverlay';
 
 // Local inline icons (self-contained; avoids dependence on the ui/Icons surface)
-const SmileIcon = ({ size = 22 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <circle cx="12" cy="12" r="10" />
-    <path d="M8 14s1.5 2 4 2 4-2 4-2" />
-    <line x1="9" y1="9" x2="9.01" y2="9" />
-    <line x1="15" y1="9" x2="15.01" y2="9" />
-  </svg>
-);
-
 const FileIcon = ({ size = 20 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
     <polyline points="14 2 14 8 20 8" />
-  </svg>
-);
-
-const PaperclipIcon = ({ size = 22 }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
   </svg>
 );
 
@@ -69,10 +53,6 @@ function formatDayLabel(date) {
   if (start === startToday - 86400000) return 'Yesterday';
   return formatDate(date);
 }
-
-const MAX_ATTACHMENTS = 6;
-const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-const ALLOWED_EXT = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf', 'txt', 'doc', 'docx', 'xls', 'xlsx', 'zip', 'rar', '7z', 'mp3', 'm4a', 'wav', 'ogg', 'mp4', 'mov', 'webm'];
 
 function formatBytes(bytes) {
   const n = Number(bytes) || 0;
@@ -168,12 +148,48 @@ function AttachmentView({ att }) {
   );
 }
 
+function SecureAttachmentView({ att, conversationId, decryptFile }) {
+  const [resolvedUrl, setResolvedUrl] = useState(att.encrypted ? null : att.url);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    if (!att.encrypted) return undefined;
+    let cancelled = false;
+    let objectUrl = null;
+    decryptFile(conversationId, att.url)
+      .then((buffer) => {
+        objectUrl = URL.createObjectURL(new Blob([buffer], { type: att.mime || 'application/octet-stream' }));
+        if (cancelled) {
+          URL.revokeObjectURL(objectUrl);
+        } else {
+          setResolvedUrl(objectUrl);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setError('Could not decrypt attachment');
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [att.encrypted, att.url, att.mime, conversationId, decryptFile]);
+
+  if (error) {
+    return <div className="att-decrypt-state error">{error}</div>;
+  }
+  if (!resolvedUrl) {
+    return <div className="att-decrypt-state">Decrypting…</div>;
+  }
+  return <AttachmentView att={{ ...att, url: resolvedUrl }} />;
+}
+
 function mapServerMessage(m) {
   return {
     id: m.id,
     senderId: m.sender_id,
     text: m.text,
     type: m.type || 'text',
+    channel: m.channel || 'main',
     time: m.created_at || m.time,
     read: !!m.read,
     delivered: !!m.delivered,
@@ -205,6 +221,7 @@ export default function Chat() {
     ensureConversationEncryption,
     encrypt,
     decrypt,
+    decryptFile,
     isConversationEncrypted,
     getFingerprint,
     trustKey,
@@ -224,9 +241,7 @@ export default function Chat() {
   const typingTimeoutRef = useRef(null);
   const isTypingRef = useRef(false);
   const prevConvRef = useRef(null);
-  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
   const [callOpen, setCallOpen] = useState(false);
-  const [uploading, setUploading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [activeCallId, setActiveCallId] = useState(null);
   const [activeCallInitiator, setActiveCallInitiator] = useState(false);
@@ -258,74 +273,6 @@ export default function Chat() {
     });
     return off;
   }, []);
-
-  const handleEmojiPick = useCallback((emoji) => {
-    setInputText((prev) => prev + emoji);
-    setEmojiPickerOpen(false);
-    inputRef.current?.focus();
-  }, []);
-
-  const fileInputRef = useRef(null);
-  const pendingAttachmentsRef = useRef([]);
-  const [pendingAttachments, setPendingAttachments] = useState([]);
-
-  useEffect(() => { pendingAttachmentsRef.current = pendingAttachments; }, [pendingAttachments]);
-  // Leaving the chat must not leak the object URLs backing attachment
-  // previews; they are only revoked on send or per-file removal otherwise.
-  useEffect(() => {
-    return () => {
-      pendingAttachmentsRef.current.forEach((a) => {
-        if (a.preview && a.preview.startsWith('blob:')) URL.revokeObjectURL(a.preview);
-      });
-    };
-  }, []);
-
-  const handleFilesPick = useCallback((e) => {
-    const files = Array.from(e.target.files || []);
-    if (files.length === 0) return;
-    const accepted = [];
-    let rejected = 0;
-    for (const file of files) {
-      const ext = (file.name.split('.').pop() || '').toLowerCase();
-      if (file.size > MAX_ATTACHMENT_BYTES) { rejected++; continue; }
-      if (!file.type.startsWith('image/') && !file.type.startsWith('audio/') && !ALLOWED_EXT.includes(ext)) {
-        rejected++;
-        continue;
-      }
-      accepted.push({
-        id: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name,
-        size: file.size,
-        type: file.type || 'application/octet-stream',
-        isImage: (file.type || '').startsWith('image/'),
-        isAudio: (file.type || '').startsWith('audio/'),
-        preview: URL.createObjectURL(file),
-        file,
-      });
-    }
-    if (rejected > 0) addToast(`${rejected} file(s) skipped — max 20MB, unsupported type`, 'error');
-    if (accepted.length > 0) {
-      setPendingAttachments((prev) => {
-        const room = MAX_ATTACHMENTS - prev.length;
-        if (room <= 0) return prev;
-        if (accepted.length > room) addToast(`Only ${MAX_ATTACHMENTS} files per message`, 'error');
-        return [...prev, ...accepted.slice(0, room)];
-      });
-    }
-    if (fileInputRef.current) fileInputRef.current.value = '';
-  }, [addToast]);
-
-  const removePendingAttachment = useCallback((idx) => {
-    setPendingAttachments((prev) => {
-      const next = [...prev];
-      const removed = next.splice(idx, 1);
-      removed.forEach((a) => {
-        if (a.preview) URL.revokeObjectURL(a.preview);
-      });
-      return next;
-    });
-  }, []);
-
 
   const currentUserId = user?.id;
 
@@ -531,7 +478,9 @@ export default function Chat() {
       setSelectedConversation(null);
       return null;
     }
-    const convMessages = messages[selectedConversation] || [];
+    const convMessages = (messages[selectedConversation] || []).filter(
+      (m) => ['main', 'secure'].includes(m.channel || 'main')
+    );
     const otherUserId = conv.participants.find((p) => p !== currentUserId);
     const otherUser = getUser(otherUserId);
     const item = items.find((i) => i.id === conv.itemId);
@@ -542,13 +491,13 @@ export default function Chat() {
 
     const handleSend = async () => {
       const plaintext = inputText.trim();
-      const hasText = plaintext.length > 0;
-      const hasFiles = pendingAttachments.length > 0;
-      if ((!hasText && !hasFiles) || uploading) return;
+      if (!plaintext) return;
 
-      // Saves the message server-side when there is no live socket, and drops
-      // the optimistic copy again if the write fails so the bubble does not
-      // linger as if it had been delivered.
+      if (!encReady || !isConversationEncrypted(selectedConversation)) {
+        addToast('Secure connection is still being established. Try again in a moment.', 'error');
+        return;
+      }
+
       let localMessageId = null;
       const persistViaRest = async (payload) => {
         try {
@@ -559,89 +508,35 @@ export default function Chat() {
         }
       };
 
-      let uploaded = [];
-      if (hasFiles) {
-        setUploading(true);
-        const batch = [...pendingAttachments];
-        const results = await Promise.allSettled(
-          batch.map((a) => api.upload.chatAttachment(a.file))
-        );
-        const failed = [];
-        results.forEach((r, i) => {
-          const f = r.status === 'fulfilled' ? r.value?.file : null;
-          if (f && f.url) {
-            uploaded.push({
-              kind: f.kind || 'document',
-              url: f.url,
-              filename: f.filename || batch[i].name,
-              mime: f.mime || batch[i].type,
-              size: Number(f.size) || batch[i].size,
-            });
-          } else {
-            failed.push(batch[i].name);
-          }
-        });
-        setUploading(false);
-
-        if (failed.length > 0) addToast(`Could not upload: ${failed.join(', ')}`, 'error');
-        if (uploaded.length === 0) return;
+      let encMeta;
+      try {
+        encMeta = await encrypt(selectedConversation, plaintext);
+      } catch (err) {
+        console.error('Encryption failed, message not sent:', err);
+        addToast('Encryption failed — message not sent', 'error');
+        return;
       }
 
-      const type = hasText ? 'text' : 'file';
-      const sendOptions = { type, attachments: uploaded };
-
-      let encMeta = null;
-      if (isConversationEncrypted(selectedConversation) && hasText) {
-        try {
-          encMeta = await encrypt(selectedConversation, plaintext);
-        } catch (err) {
-          console.error('Encryption failed, message not sent:', err);
-          addToast('Encryption failed — message not sent', 'error');
-          return;
-        }
-      }
-
-      // Persist through exactly one transport. The socket handler on the server
-      // also inserts the message, so using both would write it twice. When no
-      // socket is connected (which is the case on the current Netlify deploy,
-      // where Socket.IO is disabled) the REST endpoint is the only path, so
-      // without this fallback sent messages vanished on reload.
+      const sendOptions = { type: 'text', channel: 'main', attachments: [] };
       const liveSocket = getSocket();
       const canUseSocket = !!liveSocket?.connected;
 
-      if (encMeta) {
-        localMessageId = sendMessage(selectedConversation, plaintext, encMeta, sendOptions);
-        if (canUseSocket) {
-          socketSendMessage(selectedConversation, '', {
-            type,
-            encrypted: true,
-            ciphertext: encMeta.ciphertext,
-            iv: encMeta.iv,
-            attachments: uploaded,
-          });
-        } else {
-          await persistViaRest({
-            text: '',
-            type,
-            encrypted: true,
-            ciphertext: encMeta.ciphertext,
-            iv: encMeta.iv,
-            attachments: uploaded,
-          });
-        }
+      localMessageId = sendMessage(selectedConversation, plaintext, encMeta, sendOptions);
+
+      const payload = {
+        type: 'text',
+        channel: 'main',
+        encrypted: true,
+        ciphertext: encMeta.ciphertext,
+        iv: encMeta.iv,
+        attachments: [],
+      };
+      if (canUseSocket) {
+        socketSendMessage(selectedConversation, '', payload);
       } else {
-        localMessageId = sendMessage(selectedConversation, hasText ? plaintext : '', null, sendOptions);
-        if (canUseSocket) {
-          socketSendMessage(selectedConversation, hasText ? plaintext : '', sendOptions);
-        } else {
-          await persistViaRest({ text: hasText ? plaintext : '', ...sendOptions });
-        }
+        await persistViaRest({ text: '', ...payload });
       }
 
-      pendingAttachments.forEach((a) => {
-        if (a.preview && a.preview.startsWith('blob:')) URL.revokeObjectURL(a.preview);
-      });
-      setPendingAttachments([]);
       setInputText('');
       requestAnimationFrame(autoResizeInput);
 
@@ -763,7 +658,12 @@ export default function Chat() {
                     {msg.attachments?.length > 0 && (
                       <div className="msg-attachments">
                         {msg.attachments.map((att, ai) => (
-                          <AttachmentView key={att.id || `${att.url}-${ai}`} att={att} />
+                          <SecureAttachmentView
+                            key={att.id || `${att.url}-${ai}`}
+                            att={att}
+                            conversationId={selectedConversation}
+                            decryptFile={decryptFile}
+                          />
                         ))}
                       </div>
                     )}
@@ -797,45 +697,11 @@ export default function Chat() {
 
         <div className="message-input-bar">
           <div className="input-bar-inner">
-            <button type="button" className="emoji-btn" onClick={() => setEmojiPickerOpen((o) => !o)} aria-label="Emoji" aria-expanded={emojiPickerOpen}>
-              <SmileIcon size={22} />
-            </button>
-            <button type="button" className="attach-btn" onClick={() => fileInputRef.current?.click()} aria-label="Attach file">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-              </svg>
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="file-input-hidden"
-              onChange={handleFilesPick}
-            />
-            {pendingAttachments.length > 0 && (
-              <div className="pending-attachments">
-                {pendingAttachments.map((f, i) => (
-                  <div className="pending-attachment" key={`${f.name}-${i}`}>
-                    {f.isImage ? <img src={f.preview} alt={f.name} /> : f.isAudio ? <AudioIcon size={20} /> : <FileIcon size={20} />}
-                    <span className="pending-attachment-name">{f.name}</span>
-                    <span className="pending-attachment-size">{formatBytes(f.size)}</span>
-                    <button type="button" className="pending-attachment-remove" onClick={() => removePendingAttachment(i)} aria-label="Remove">
-                      <XIcon size={16} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-            {uploading && (
-              <div className="uploading-bar">
-                <span className="uploading-spinner" /> Uploading files…
-              </div>
-            )}
             <textarea
               ref={inputRef}
               rows={1}
               className="message-input"
-              placeholder="Type a message…"
+              placeholder="Type an encrypted message…"
               value={inputText}
               onChange={(e) => {
                 setInputText(e.target.value);
@@ -852,16 +718,11 @@ export default function Chat() {
             <button
               className="send-btn"
               onClick={handleSend}
-              disabled={uploading || (!inputText.trim() && pendingAttachments.length === 0)}
+              disabled={!inputText.trim() || !encReady}
             >
-              {uploading ? <span className="uploading-spinner light" /> : <SendIcon size={20} />}
+              <SendIcon size={20} />
             </button>
           </div>
-          {emojiPickerOpen && (
-            <div className="emoji-picker-wrap">
-              <EmojiPicker onSelect={handleEmojiPick} onClose={() => setEmojiPickerOpen(false)} />
-            </div>
-          )}
           {callOpen && (
             <CallOverlay
               conversationId={activeCallConversation || selectedConversation}

@@ -7,15 +7,14 @@ import sys
 import time
 import uuid
 
-import jwt
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
-from .. import config, db, totp
+from .. import config, db, two_factor
 from ..ai import AI_PROMPT_DEFAULTS, AI_PROVIDERS, ai_config, has_llm
 from ..deps import require_admin
 from ..email import send_notification_email
 from ..notifications import notify
-from ..security import generate_token, decode_token
+from ..security import generate_token
 from .payments import refund_txn
 
 logger = logging.getLogger("tradehub")
@@ -130,7 +129,6 @@ def _replace_database(buffer):
 def admin_login(request: Request, body: dict = Body(...)):
     email = body.get("email")
     password = body.get("password")
-    code = body.get("code") or body.get("twoFactorCode")
     forwarded = request.headers.get("x-forwarded-for") if request else None
     ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request and request.client else "unknown")
     recent = _recent_admin_failures(ip)
@@ -139,19 +137,20 @@ def admin_login(request: Request, body: dict = Body(...)):
     if not secrets.compare_digest(str(email), ADMIN_EMAIL) or not secrets.compare_digest(str(password or ""), config.ADMIN_PASSWORD):
         recent.append(time.time())
         raise HTTPException(status_code=401, detail={"error": "Invalid admin credentials"})
-    admin_id = ensure_admin_row()
-    admin = db.get("SELECT * FROM users WHERE id = ?", (admin_id,))
-    if admin and admin.get("two_factor_enabled"):
-        if not code:
-            challenge = jwt.encode({"userId": admin_id, "purpose": "admin_2fa_login", "exp": int(time.time()) + 300}, config.JWT_SECRET, algorithm="HS256")
-            return {"twoFactorRequired": True, "challengeToken": challenge}
-        if not (admin.get("two_factor_secret") and totp.verify_totp(admin["two_factor_secret"], code)):
-            remaining = totp.consume_backup_code(admin.get("two_factor_backup_codes") or "[]", code)
-            if remaining is None:
-                recent.append(time.time())
-                raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
-            db.run("UPDATE users SET two_factor_backup_codes = ?, updated_at = datetime('now') WHERE id = ?", (json.dumps(remaining), admin_id))
     _ADMIN_LOGIN_ATTEMPTS.pop(ip, None)
+    admin_id = ensure_admin_row()
+    row = db.get("SELECT * FROM users WHERE id = ?", (admin_id,))
+    if two_factor.user_enabled(row):
+        return {
+            "twoFactorRequired": True,
+            "challengeToken": two_factor.create_challenge(admin_id, two_factor.ADMIN_LOGIN_PURPOSE),
+            "methods": two_factor.methods(row),
+        }
+    if config.ADMIN_2FA_REQUIRED:
+        return {
+            "adminSetupRequired": True,
+            "setupToken": two_factor.create_challenge(admin_id, two_factor.ADMIN_SETUP_PURPOSE),
+        }
     # Carry the same `isAdmin` claim the Node backend signs, so an admin token
     # issued here is still accepted if the frontend is later pointed at the
     # Node server (its adminAuth gate checks decoded.isAdmin).
@@ -160,29 +159,95 @@ def admin_login(request: Request, body: dict = Body(...)):
     return {"token": token}
 
 
+def _admin_from_challenge(token, purpose):
+    admin_id = two_factor.decode_challenge(token, purpose)
+    if not admin_id:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "Your verification session expired. Please sign in again."},
+        )
+    row = db.get("SELECT * FROM users WHERE id = ? AND is_admin = 1", (admin_id,))
+    if not row:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "Your verification session expired. Please sign in again."},
+        )
+    return row
+
+
+def _admin_session(admin_id):
+    return {"token": generate_token(admin_id, isAdmin=True)}
+
+
 @router.post("/2fa/verify-login")
-def admin_verify_2fa(request: Request, body: dict = Body(...)):
-    challenge_token = body.get("challengeToken")
-    code = body.get("code")
-    if not challenge_token or not code:
-        raise HTTPException(status_code=400, detail={"error": "Challenge token and code are required"})
+def admin_verify_two_factor_login(body: dict = Body(...)):
+    row = _admin_from_challenge(body.get("challengeToken"), two_factor.ADMIN_LOGIN_PURPOSE)
+    if not two_factor.user_enabled(row):
+        return _admin_session(row["id"])
+    code = (body.get("code") or "").strip()
+    if not code:
+        raise HTTPException(status_code=400, detail={"error": "Enter your authentication code"})
+    if not two_factor.consume_code(row, code):
+        raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
+    _log_audit(row["id"], "admin_login", "user", row["id"])
+    return _admin_session(row["id"])
+
+
+@router.post("/2fa/request-email")
+def admin_request_two_factor_email(body: dict = Body(...)):
+    row = _admin_from_challenge(body.get("challengeToken"), two_factor.ADMIN_LOGIN_PURPOSE)
+    if not two_factor.user_enabled(row):
+        raise HTTPException(status_code=400, detail={"error": "Two-factor authentication is not enabled"})
+    result = two_factor.issue_email_code(row)
+    if result is None:
+        raise HTTPException(status_code=503, detail={"error": "Email verification is not available right now"})
+    payload = {"message": "We emailed you a 6-digit code"}
+    if result.get("devCode"):
+        payload["devCode"] = result["devCode"]
+    return payload
+
+
+@router.post("/2fa/setup")
+def admin_two_factor_setup(body: dict = Body(...)):
+    row = _admin_from_challenge(body.get("setupToken"), two_factor.ADMIN_SETUP_PURPOSE)
     try:
-        decoded = jwt.decode(challenge_token, config.JWT_SECRET, algorithms=["HS256"])
-    except Exception:
-        raise HTTPException(status_code=401, detail={"error": "Your sign-in session expired. Please log in again."})
-    if decoded.get("purpose") != "admin_2fa_login":
-        raise HTTPException(status_code=401, detail={"error": "Invalid sign-in challenge"})
-    admin = db.get("SELECT * FROM users WHERE id = ?", (decoded.get("userId"),))
-    if not admin or not admin.get("is_admin"):
-        raise HTTPException(status_code=401, detail={"error": "Invalid sign-in challenge"})
-    if not (admin.get("two_factor_secret") and totp.verify_totp(admin.get("two_factor_secret"), code)):
-        remaining = totp.consume_backup_code(admin.get("two_factor_backup_codes") or "[]", code)
-        if remaining is None:
-            raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
-        db.run("UPDATE users SET two_factor_backup_codes = ?, updated_at = datetime('now') WHERE id = ?", (json.dumps(remaining), admin["id"]))
-    token = generate_token(admin["id"], isAdmin=True)
-    _log_audit(admin["id"], "admin_login", "user", admin["id"])
-    return {"token": token}
+        return two_factor.start_setup(row)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail={"error": str(err)})
+
+
+@router.post("/2fa/enable")
+def admin_two_factor_enable(body: dict = Body(...)):
+    row = _admin_from_challenge(body.get("setupToken"), two_factor.ADMIN_SETUP_PURPOSE)
+    code = (body.get("code") or "").strip()
+    if not code:
+        raise HTTPException(status_code=400, detail={"error": "Enter your authentication code"})
+    try:
+        result = two_factor.enable(row["id"], code)
+    except ValueError as err:
+        raise HTTPException(status_code=401, detail={"error": str(err)})
+    _log_audit(row["id"], "admin_2fa_enabled", "user", row["id"])
+    payload = _admin_session(row["id"])
+    payload["backupCodes"] = result["backupCodes"]
+    return payload
+
+
+@router.get("/2fa/status")
+def admin_two_factor_status(admin: dict = Depends(require_admin)):
+    row = db.get("SELECT * FROM users WHERE id = ?", (admin["id"],))
+    return two_factor.status(row)
+
+
+@router.post("/2fa/disable")
+def admin_two_factor_disable(admin: dict = Depends(require_admin), body: dict = Body(...)):
+    row = db.get("SELECT * FROM users WHERE id = ?", (admin["id"],))
+    if not two_factor.user_enabled(row):
+        raise HTTPException(status_code=400, detail={"error": "Two-factor authentication is not enabled"})
+    if not two_factor.consume_code(row, (body.get("code") or "").strip()):
+        raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
+    two_factor.disable(admin["id"])
+    _log_audit(admin["id"], "admin_2fa_disabled", "user", admin["id"])
+    return {"success": True, "enabled": False}
 
 
 # ---- Dashboard --------------------------------------------------------------
@@ -999,7 +1064,10 @@ def update_platform_settings(body: dict = Body(...), admin: dict = Depends(requi
         "maintenance_mode",
         "platform_fee_percent",
         "gift_card_fee_percent",
+        "gift_card_fee_percent_basic",
+        "gift_card_fee_percent_premium",
         "gift_card_premium_fee_percent",
+        "international_card_fee_percent",
         "international_card_surcharge_percent",
         "fx_spread_percent",
         "usd_settlement_enabled",
@@ -1032,10 +1100,17 @@ def update_platform_settings(body: dict = Body(...), admin: dict = Depends(requi
     updated = []
     for key in allowed:
         if key in body and body[key] is not None:
-            db.run(
-                "UPDATE platform_settings SET value = ?, updated_at = datetime('now') WHERE key = ?",
-                (str(body[key]), key),
-            )
+            existing = db.get("SELECT key FROM platform_settings WHERE key = ?", (key,))
+            if existing:
+                db.run(
+                    "UPDATE platform_settings SET value = ?, updated_at = datetime('now') WHERE key = ?",
+                    (str(body[key]), key),
+                )
+            else:
+                db.run(
+                    "INSERT INTO platform_settings (key, value) VALUES (?, ?)",
+                    (key, str(body[key])),
+                )
             updated.append(key)
 
     api_key = str(body.get("ai_api_key") or "").strip()

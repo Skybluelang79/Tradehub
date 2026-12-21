@@ -136,6 +136,11 @@ def test_create_intent_credit_only_and_in_progress():
     assert body["status"] == "pending"
     assert body["creditCents"] == 500000
     assert body["amountCents"] == 500000
+    assert body["merchandiseCents"] == 500000
+    assert body["shippingCents"] == 0
+    assert body["taxCents"] == 0
+    assert body["fxCents"] == 0
+    assert body["processingFeeCents"] == 0
     txn = db.get("SELECT * FROM transactions WHERE id = ?", (body["transactionId"],))
     assert txn["status"] == "pending"
     assert txn["method"] == "credit"
@@ -151,7 +156,7 @@ def test_create_intent_credit_only_and_in_progress():
 
 
 def test_create_intent_demo_card_reserves_item():
-    item = make_item(SELLER_TOKEN, price=5000, payload={"quantity": 1})
+    item = make_item(SELLER_TOKEN, price=5000)
     res = client.post("/api/payments/create-intent", json={"itemId": item["id"], "method": "card"}, headers=auth(BUYER_TOKEN))
     assert res.status_code == 200, res.text
     body = res.json()
@@ -162,11 +167,49 @@ def test_create_intent_demo_card_reserves_item():
     txn = db.get("SELECT * FROM transactions WHERE id = ?", (body["transactionId"],))
     assert txn["status"] == "pending"
     assert txn["paystack_reference"].startswith("demo_")
-    assert db.get("SELECT status FROM items WHERE id = ?", (item["id"],))["status"] == "sold"
+    row = db.get("SELECT status, quantity FROM items WHERE id = ?", (item["id"],))
+    assert row["status"] == "active"
+    assert row["quantity"] == 4
 
     sold = client.post("/api/payments/create-intent", json={"itemId": item["id"], "method": "card"}, headers=auth(BUYER_TOKEN))
-    assert sold.status_code == 400
-    assert "already sold" in sold.json()["error"]
+    assert sold.status_code == 200, sold.text
+
+
+def test_create_intent_international_card_surcharge():
+    key = "international_card_fee_percent"
+    original = db.get("SELECT value FROM platform_settings WHERE key = ?", (key,))
+    try:
+        db.run("INSERT OR REPLACE INTO platform_settings (key, value) VALUES (?, ?)", (key, "5"))
+        item = make_item(SELLER_TOKEN, price=5000)
+        res = client.post(
+            "/api/payments/create-intent",
+            json={"itemId": item["id"], "method": "card", "internationalCard": True},
+            headers=auth(BUYER_TOKEN),
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["merchandiseCents"] == 500000
+        assert body["processingFeeCents"] == 25000
+        assert body["amountCents"] == 525000
+    finally:
+        if original:
+            db.run("UPDATE platform_settings SET value = ? WHERE key = ?", (original["value"], key))
+        else:
+            db.run("DELETE FROM platform_settings WHERE key = ?", (key,))
+
+
+def test_gift_card_fee_rate_uses_configured_tier():
+    key = "gift_card_fee_percent_basic"
+    original = db.get("SELECT value FROM platform_settings WHERE key = ?", (key,))
+    try:
+        db.run("INSERT OR REPLACE INTO platform_settings (key, value) VALUES (?, ?)", (key, "2"))
+        rate = payments_router.get_fee_rate_for_seller("free-plan-seller", {"category": "Gift cards"})
+        assert rate == pytest.approx(0.02)
+    finally:
+        if original:
+            db.run("UPDATE platform_settings SET value = ? WHERE key = ?", (original["value"], key))
+        else:
+            db.run("DELETE FROM platform_settings WHERE key = ?", (key,))
 
 
 def test_saved_card_requires_paystack():
@@ -219,6 +262,11 @@ def test_cart_checkout_demo():
     assert len(body["transactionIds"]) == 2
     assert body["totalCents"] == 500000
     assert body["creditCents"] == 100000
+    assert body["merchandiseCents"] == 500000
+    assert body["shippingCents"] == 0
+    assert body["taxCents"] == 0
+    assert body["fxCents"] == 0
+    assert body["processingFeeCents"] == 0
     assert body["count"] == 2
     for tid in body["transactionIds"]:
         txn = db.get("SELECT * FROM transactions WHERE id = ?", (tid,))
@@ -229,7 +277,7 @@ def test_cart_checkout_demo():
 
 
 def test_confirm_receipt_finalizes_and_credits_seller():
-    item = make_item(SELLER_TOKEN, price=4000, payload={"quantity": 1})
+    item = make_item(SELLER_TOKEN, price=4000)
     intent = client.post("/api/payments/create-intent", json={"itemId": item["id"], "method": "card"}, headers=auth(BUYER_TOKEN)).json()
     txn_id = intent["transactionId"]
 
@@ -243,7 +291,9 @@ def test_confirm_receipt_finalizes_and_credits_seller():
     wallet = db.get("SELECT * FROM wallets WHERE user_id = ?", (SELLER_ID,))
     assert wallet["available_cents"] == 380000
     assert wallet["lifetime_cents"] == 380000
-    assert db.get("SELECT status FROM items WHERE id = ?", (item["id"],))["status"] == "sold"
+    row = db.get("SELECT status, quantity FROM items WHERE id = ?", (item["id"],))
+    assert row["status"] == "active"
+    assert row["quantity"] == 4
 
 
 def test_refund_completed_claws_back_wallet():
@@ -412,7 +462,7 @@ def test_verify_rejects_amount_mismatch(monkeypatch):
 
 
 def test_refund_does_not_mark_refunded_when_gateway_fails(monkeypatch):
-    item = make_item(SELLER_TOKEN, price=2000, payload={"quantity": 1})
+    item = make_item(SELLER_TOKEN, price=2000)
     intent = client.post(
         "/api/payments/create-intent",
         json={"itemId": item["id"], "method": "card"},
@@ -441,7 +491,9 @@ def test_refund_does_not_mark_refunded_when_gateway_fails(monkeypatch):
     assert txn["status"] == "completed"
     after = db.get("SELECT * FROM wallets WHERE user_id = ?", (SELLER_ID,))
     assert after["available_cents"] == before["available_cents"]
-    assert db.get("SELECT status FROM items WHERE id = ?", (item["id"],))["status"] == "sold"
+    row = db.get("SELECT status, quantity FROM items WHERE id = ?", (item["id"],))
+    assert row["status"] == "active"
+    assert row["quantity"] == 4
 
 
 def test_finalize_completed_is_idempotent():

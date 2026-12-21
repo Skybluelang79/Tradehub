@@ -290,39 +290,6 @@
   to { transform: rotate(360deg); }
 }
 
-/* Email / Phone tab switcher */
-.auth-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 4px;
-  margin-bottom: 20px;
-  background: var(--bg-secondary);
-  border-radius: 12px;
-}
-
-.auth-tab {
-  flex: 1;
-  padding: 10px;
-  background: transparent;
-  border: none;
-  border-radius: 9px;
-  color: var(--text-secondary);
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-
-.auth-tab:hover:not(.active) {
-  color: var(--text-primary);
-}
-
-.auth-tab.active {
-  background: var(--bg-primary);
-  color: var(--accent);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-}
-
 .auth-divider {
   display: flex;
   align-items: center;

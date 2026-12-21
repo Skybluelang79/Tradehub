@@ -21,6 +21,49 @@
   margin-bottom: 0;
 }
 
+.payment-guide-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.payment-guide-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--transition-fast), transform var(--transition-fast);
+}
+
+.payment-guide-card:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.payment-guide-title {
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.payment-guide-text {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.payment-guide-link {
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
 .buyer-protection-card {
   background: linear-gradient(135deg, var(--secondary), var(--primary));
   border: 1px solid var(--border);
@@ -719,8 +762,8 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  background: linear-gradient(135deg, var(--secondary), var(--primary));
-  color: white;
+  background: linear-gradient(135deg, #0B7A55, #0F8A63 60%, #0A5C42);
+  color: #fff;
   text-align: center;
   padding: 10px;
 }

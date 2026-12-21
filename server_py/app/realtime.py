@@ -107,13 +107,15 @@ async def connect(sid, environ, auth):
     try:
         decoded = decode_token(token)
         user = db.get(
-            "SELECT id, name, avatar, status, is_admin AS is_admin FROM users WHERE id = ?",
+            "SELECT id, name, avatar, status, is_admin AS is_admin, token_version FROM users WHERE id = ?",
             (decoded.get("userId"),),
         )
         if not user:
             raise socketio.exceptions.ConnectionRefusedError("User not found")
         if user["status"] in ("banned", "suspended"):
             raise socketio.exceptions.ConnectionRefusedError("Account unavailable")
+        if int(user.get("token_version") or 0) != int(decoded.get("tokenVersion") or 0):
+            raise socketio.exceptions.ConnectionRefusedError("Session expired")
     except socketio.exceptions.ConnectionRefusedError:
         raise
     except Exception:
@@ -159,8 +161,19 @@ async def _send_message(sid, data):
     ciphertext = data.get("ciphertext")
     iv = data.get("iv")
     msg_type = data.get("type") or "text"
+    channel = data.get("channel") or "main"
     attachments = data.get("attachments") or []
     reply_to = data.get("replyTo")
+
+    if channel not in ("main", "secure"):
+        await sio.emit("conversation_error", {"error": "Unknown chat channel"}, to=sid)
+        return
+    if not isinstance(attachments, list):
+        await sio.emit("conversation_error", {"error": "Invalid attachments"}, to=sid)
+        return
+    if channel == "main" and attachments:
+        await sio.emit("conversation_error", {"error": "Attachments are only allowed in secure chat"}, to=sid)
+        return
 
     is_file = msg_type == "file"
     has_cipher = isinstance(ciphertext, str) and bool(ciphertext) and isinstance(iv, str) and bool(iv)
@@ -205,8 +218,8 @@ async def _send_message(sid, data):
 
     message_id = str(uuid.uuid4())
     db.run(
-        "INSERT INTO messages (id, conversation_id, sender_id, text, encrypted, ciphertext, iv, type, reply_to_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, conversation_id, sender_id, text, encrypted, ciphertext, iv, type, reply_to_id, channel) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             message_id,
             conversation_id,
@@ -217,6 +230,7 @@ async def _send_message(sid, data):
             iv or None,
             msg_type,
             reply_to or None,
+            channel,
         ),
     )
 
@@ -224,8 +238,8 @@ async def _send_message(sid, data):
         if not att.get("url"):
             continue
         db.run(
-            "INSERT INTO message_attachments (id, message_id, conversation_id, sender_id, kind, url, filename, mime, size) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO message_attachments (id, message_id, conversation_id, sender_id, kind, url, filename, mime, size, encrypted) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 str(uuid.uuid4()),
                 message_id,
@@ -236,6 +250,7 @@ async def _send_message(sid, data):
                 att.get("filename") or "Attachment",
                 att.get("mime") or "",
                 int(att.get("size") or 0),
+                1 if att.get("encrypted") else 0,
             ),
         )
 

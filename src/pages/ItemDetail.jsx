@@ -101,10 +101,12 @@ export default function ItemDetail() {
   const [showAllReviews, setShowAllReviews] = useState(false);
   const [showCheckout, setShowCheckout] = useState(false);
   const [checkoutMethod, setCheckoutMethod] = useState('card');
+  const [internationalCard, setInternationalCard] = useState(false);
   const [availableMethods, setAvailableMethods] = useState(null);
   const [walletCredit, setWalletCredit] = useState(0);
   const [giftCode, setGiftCode] = useState('');
   const [checkoutBusy, setCheckoutBusy] = useState(false);
+  const [checkoutBreakdown, setCheckoutBreakdown] = useState(null);
   const [checkoutResult, setCheckoutResult] = useState(null);
   const [checkoutBank, setCheckoutBank] = useState(null);
   const [checkoutError, setCheckoutError] = useState('');
@@ -213,10 +215,12 @@ export default function ItemDetail() {
   const resetCheckout = () => {
     setShowCheckout(false);
     setCheckoutMethod('card');
+    setInternationalCard(false);
     setAvailableMethods(null);
     setWalletCredit(0);
     setGiftCode('');
     setCheckoutBusy(false);
+    setCheckoutBreakdown(null);
     setCheckoutResult(null);
     setCheckoutBank(null);
     setCheckoutError('');
@@ -300,11 +304,13 @@ export default function ItemDetail() {
     }
     setCheckoutBusy(true);
     setCheckoutError('');
+    setCheckoutBreakdown(null);
     try {
       const payload = {
         itemId: selectedItem.id,
         method: checkoutMethod,
         shippingAddressId,
+        internationalCard,
       };
       if (checkoutMethod === 'gift_card') {
         payload.giftCardCode = giftCode.trim();
@@ -312,6 +318,17 @@ export default function ItemDetail() {
       const defaultCard = savedMethods.find((m) => m.is_default) || savedMethods[0];
       if (useSavedCard && defaultCard) payload.paymentMethodId = defaultCard.id;
       const res = await api.payments.createIntent(payload);
+      setCheckoutBreakdown({
+        merchandiseCents: res.merchandiseCents ?? Math.round(displayPrice * 100),
+        shippingCents: res.shippingCents ?? 0,
+        taxCents: res.taxCents ?? 0,
+        fxCents: res.fxCents ?? 0,
+        processingFeeCents: res.processingFeeCents ?? 0,
+        creditCents: res.creditCents ?? 0,
+        totalCents: res.amountCents ?? res.totalCents ?? Math.round(displayPrice * 100),
+        chargeCents: res.chargeCents ?? Math.max(0, (res.amountCents ?? res.totalCents ?? Math.round(displayPrice * 100)) - (res.creditCents ?? 0)),
+        currency: res.currency || selectedItem?.currency || 'NGN',
+      });
 
       // Store credit / demo / one-tap saved-card charges land in escrow as
       // `pending` — the buyer releases them from Payments once they confirm
@@ -385,6 +402,20 @@ export default function ItemDetail() {
     });
   };
 
+  const formatBreakdownCents = (cents) => formatPrice((cents || 0) / 100, checkoutBreakdown?.currency);
+
+  const renderCheckoutBreakdown = () => checkoutBreakdown && (
+    <div className="checkout-fee-breakdown">
+      <div className="checkout-fee-breakdown-row"><span>Merchandise</span><span>{formatBreakdownCents(checkoutBreakdown.merchandiseCents)}</span></div>
+      <div className="checkout-fee-breakdown-row"><span>Shipping</span><span>{formatBreakdownCents(checkoutBreakdown.shippingCents)}</span></div>
+      <div className="checkout-fee-breakdown-row"><span>Tax</span><span>{formatBreakdownCents(checkoutBreakdown.taxCents)}</span></div>
+      <div className="checkout-fee-breakdown-row"><span>FX spread</span><span>{formatBreakdownCents(checkoutBreakdown.fxCents)}</span></div>
+      <div className="checkout-fee-breakdown-row"><span>Processing fee</span><span>{formatBreakdownCents(checkoutBreakdown.processingFeeCents)}</span></div>
+      <div className="checkout-fee-breakdown-row"><span>Store credit</span><span>-{formatBreakdownCents(checkoutBreakdown.creditCents)}</span></div>
+      <div className="checkout-fee-breakdown-row checkout-fee-breakdown-total"><span>Charged</span><span>{formatBreakdownCents(checkoutBreakdown.chargeCents)}</span></div>
+    </div>
+  );
+
   const handleTouchStart = (e) => {
     setTouchStart(e.touches[0].clientX);
   };
@@ -440,11 +471,6 @@ export default function ItemDetail() {
   useEffect(() => {
     if (!selectedItem) return;
     incrementItemViews(selectedItem.id);
-    try {
-      const stored = JSON.parse(localStorage.getItem('tradehub_recently_viewed') || '[]');
-      const updated = [selectedItem.id, ...stored.filter(id => id !== selectedItem.id)].slice(0, 20);
-      localStorage.setItem('tradehub_recently_viewed', JSON.stringify(updated));
-    } catch { /* malformed storage is ignored */ }
   }, [selectedItem, incrementItemViews]);
 
   const handleShare = useCallback(() => {
@@ -1434,18 +1460,22 @@ export default function ItemDetail() {
             {checkoutOrderId && (
               <p className="checkout-order-ref">Order #{checkoutOrderId.slice(0, 8).toUpperCase()}</p>
             )}
+            {renderCheckoutBreakdown()}
           </>
         ) : checkoutBank ? (
-          <BankTransferPanel
-            reference={checkoutBank.reference}
-            details={checkoutBank.bankTransfer}
-            onPaid={() => {
-              markAsSold(selectedItem.id);
-              setCheckoutOrderId(checkoutBank.orderId || '');
-              setCheckoutBank(null);
-              setCheckoutResult(true);
-            }}
-          />
+          <>
+            {renderCheckoutBreakdown()}
+            <BankTransferPanel
+              reference={checkoutBank.reference}
+              details={checkoutBank.bankTransfer}
+              onPaid={() => {
+                markAsSold(selectedItem.id);
+                setCheckoutOrderId(checkoutBank.orderId || '');
+                setCheckoutBank(null);
+                setCheckoutResult(true);
+              }}
+            />
+          </>
         ) : (
           <div>
             <p className="checkout-price-line">Total <strong>{formatPrice(displayPrice, selectedItem?.currency)}</strong></p>
@@ -1490,6 +1520,18 @@ export default function ItemDetail() {
                 );
               })}
             </div>
+
+            {checkoutMethod === 'card' && (
+              <label className="checkout-saved-card">
+                <input
+                  type="checkbox"
+                  checked={internationalCard}
+                  onChange={(e) => setInternationalCard(e.target.checked)}
+                />
+                Paying with an international card
+                <span className="checkout-fee-note">A processing surcharge may apply.</span>
+              </label>
+            )}
 
             {checkoutMethod === 'card' && defaultCard && (
               <label className={`checkout-saved-card ${useSavedCard ? 'active' : ''}`}>

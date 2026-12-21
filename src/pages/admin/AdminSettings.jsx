@@ -27,6 +27,10 @@ const defaultSettings = {
   maxImagesPerItem: 6,
   maxListingPrice: 100000,
   transactionFeePercent: 2.5,
+  giftCardFeeBasic: 2,
+  giftCardFeePremium: 1.5,
+  internationalCardFeePercent: 3.9,
+  fxSpreadPercent: 2,
   buyerProtectionEnabled: true,
   pushNotifications: true,
   emailNotifications: true,
@@ -63,6 +67,10 @@ const BACKEND_KEYS = {
   support_email: 'supportEmail',
   maintenance_mode: 'maintenanceMode',
   platform_fee_percent: 'transactionFeePercent',
+  gift_card_fee_percent_basic: 'giftCardFeeBasic',
+  gift_card_fee_percent_premium: 'giftCardFeePremium',
+  international_card_fee_percent: 'internationalCardFeePercent',
+  fx_spread_percent: 'fxSpreadPercent',
   currency: 'currency',
   terms_url: 'termsUrl',
   privacy_url: 'privacyUrl',
@@ -84,6 +92,10 @@ const toServerPayload = (s) => ({
   support_email: s.supportEmail,
   maintenance_mode: s.maintenanceMode ? '1' : '0',
   platform_fee_percent: String(s.transactionFeePercent),
+  gift_card_fee_percent_basic: String(s.giftCardFeeBasic ?? 2),
+  gift_card_fee_percent_premium: String(s.giftCardFeePremium ?? 1.5),
+  international_card_fee_percent: String(s.internationalCardFeePercent ?? 3.9),
+  fx_spread_percent: String(s.fxSpreadPercent ?? 2),
   currency: s.currency,
   terms_url: s.termsUrl,
   privacy_url: s.privacyUrl,
@@ -107,6 +119,10 @@ const applyServerSettings = (s, server) => {
     if (['maintenanceMode', 'aiEnabled', 'aiApiKeySet', 'aiReady'].includes(uiKey)) {
       next[uiKey] = String(v) === '1' || v === true;
     } else if (uiKey === 'transactionFeePercent') next[uiKey] = parseFloat(v) || 0;
+    else if (uiKey === 'giftCardFeeBasic') next[uiKey] = parseFloat(v) || 0;
+    else if (uiKey === 'giftCardFeePremium') next[uiKey] = parseFloat(v) || 0;
+    else if (uiKey === 'internationalCardFeePercent') next[uiKey] = parseFloat(v) || 0;
+    else if (uiKey === 'fxSpreadPercent') next[uiKey] = parseFloat(v) || 0;
     else next[uiKey] = String(v);
   }
   return next;
@@ -448,6 +464,46 @@ const AdminSettings = () => {
                     value={settings.transactionFeePercent}
                     disabled={loading}
                     onChange={(e) => handleChange('transactionFeePercent', parseFloat(e.target.value))}
+                  />
+                </div>
+                <div className="setting-item">
+                  <label>Gift Card Fee - Basic (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={settings.giftCardFeeBasic ?? 2}
+                    disabled={loading}
+                    onChange={(e) => handleChange('giftCardFeeBasic', parseFloat(e.target.value))}
+                  />
+                </div>
+                <div className="setting-item">
+                  <label>Gift Card Fee - Premium (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={settings.giftCardFeePremium ?? 1.5}
+                    disabled={loading}
+                    onChange={(e) => handleChange('giftCardFeePremium', parseFloat(e.target.value))}
+                  />
+                </div>
+                <div className="setting-item">
+                  <label>International Card Surcharge (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={settings.internationalCardFeePercent ?? 3.9}
+                    disabled={loading}
+                    onChange={(e) => handleChange('internationalCardFeePercent', parseFloat(e.target.value))}
+                  />
+                </div>
+                <div className="setting-item">
+                  <label>FX Spread (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={settings.fxSpreadPercent ?? 2}
+                    disabled={loading}
+                    onChange={(e) => handleChange('fxSpreadPercent', parseFloat(e.target.value))}
                   />
                 </div>
                 <div className="toggle-item">

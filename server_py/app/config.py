@@ -87,7 +87,7 @@ PAYSTACK_TRANSFER_FEE_PERCENT = float(os.environ.get("PAYSTACK_TRANSFER_FEE_PERC
 PAYSTACK_TRANSFER_FEE_CAP_NGN = float(os.environ.get("PAYSTACK_TRANSFER_FEE_CAP_NGN", "100"))
 FX_SPREAD_PERCENT = float(os.environ.get("FX_SPREAD_PERCENT", "2.0"))
 INTERNATIONAL_DIGITAL_HOLD_HOURS = int(os.environ.get("INTERNATIONAL_DIGITAL_HOLD_HOURS", "48"))
-GIFT_CARD_CATEGORIES = [s.strip().lower() for s in os.environ.get("GIFT_CARD_CATEGORIES", "gift_card,gift_cards,giftcard,digital_gift_card").split(",") if s.strip()]
+GIFT_CARD_CATEGORIES = [s.strip().lower() for s in os.environ.get("GIFT_CARD_CATEGORIES", "gift_card,gift_cards,gift card,gift cards,giftcard,giftcards,digital_gift_card").split(",") if s.strip()]
 
 FLUTTERWAVE_SECRET_KEY = os.environ.get("FLUTTERWAVE_SECRET_KEY", "")
 FLUTTERWAVE_PUBLIC_KEY = os.environ.get("FLUTTERWAVE_PUBLIC_KEY", "")
@@ -117,6 +117,15 @@ APP_URL = os.environ.get("APP_URL", "http://localhost:5173")
 # that forgot to set it would expose the admin panel. Use a random dev-only
 # value instead and require an explicit secret in production.
 ADMIN_PASSWORD = _secret("ADMIN_PASSWORD")
+
+# Admin 2FA is on in production by default (the first login walks the admin
+# through enrollment), while dev/test keeps the password-only path so existing
+# suites and local demos keep working. Users can opt in from their profile, and
+# REQUIRE_USER_2FA turns enrollment into a gate for every account.
+ADMIN_2FA_REQUIRED = os.environ.get(
+    "ADMIN_2FA_REQUIRED", "true" if IS_PRODUCTION else "false"
+).lower() == "true"
+REQUIRE_USER_2FA = os.environ.get("REQUIRE_USER_2FA", "false").lower() == "true"
 
 OTP_PEPPER = os.environ.get("OTP_PEPPER", "")
 SMS_API_KEY = os.environ.get("SMS_API_KEY", "")
