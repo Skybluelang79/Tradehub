@@ -464,6 +464,9 @@ CREATE TABLE IF NOT EXISTS gift_cards (
   original_cents INTEGER NOT NULL,
   purchase_cents INTEGER,
   balance_cents INTEGER NOT NULL,
+  currency TEXT DEFAULT 'NGN',
+  face_amount_cents INTEGER DEFAULT 0,
+  face_currency TEXT DEFAULT 'USD',
   issued_by TEXT,
   note TEXT DEFAULT '',
   status TEXT NOT NULL DEFAULT 'active',
@@ -475,7 +478,8 @@ CREATE TABLE IF NOT EXISTS gift_cards (
   expires_at TEXT,
   voided_at TEXT,
   voided_by TEXT,
-  created_at TEXT DEFAULT (datetime('now'))
+  created_at TEXT DEFAULT (datetime('now')),
+  updated_at TEXT DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS gift_card_brands (
@@ -495,8 +499,12 @@ CREATE TABLE IF NOT EXISTS gift_card_purchases (
   user_id TEXT NOT NULL,
   brand_id TEXT NOT NULL,
   amount_cents INTEGER NOT NULL,
+  credit_cents INTEGER NOT NULL DEFAULT 0,
   charge_amount_minor INTEGER NOT NULL,
+  fx_spread_cents INTEGER DEFAULT 0,
+  fx_rate REAL DEFAULT 0,
   currency TEXT NOT NULL,
+  requested_currency TEXT DEFAULT 'NGN',
   reference TEXT NOT NULL UNIQUE,
   status TEXT NOT NULL DEFAULT 'pending',
   card_id TEXT,
@@ -510,7 +518,9 @@ CREATE TABLE IF NOT EXISTS payouts (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
   amount_cents INTEGER NOT NULL,
+  net_amount_cents INTEGER NOT NULL DEFAULT 0,
   fee_cents INTEGER NOT NULL DEFAULT 0,
+  instant INTEGER NOT NULL DEFAULT 0,
   currency TEXT DEFAULT 'NGN',
   method TEXT NOT NULL,
   method_details TEXT DEFAULT '{}',

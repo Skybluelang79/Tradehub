@@ -4,10 +4,21 @@ import { api } from '../../services/client';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../ui/Toast';
 import { payWithCard } from '../../services/paystack';
-import { formatMoney } from '../../utils/currency';
+import {
+  formatMoney,
+  formatPrice,
+  getCurrency,
+  getDisplayCurrency,
+  isPaystackCurrency,
+} from '../../utils/currency';
 import './GiftCardModal.css';
 
 const PRESETS = [20, 50, 100, 500, 1000];
+
+function preferredCurrency() {
+  const preferred = getDisplayCurrency();
+  return isPaystackCurrency(preferred) ? preferred : 'NGN';
+}
 
 function CardFace({ brand, side }) {
   const image = side === 'front' ? brand.front_image : brand.back_image;
@@ -33,10 +44,13 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
   const { user, isAuthenticated } = useAuth();
   const { addToast } = useToast();
   const [brands, setBrands] = useState([]);
+  const [currencies, setCurrencies] = useState(['NGN']);
   const [selected, setSelected] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [amount, setAmount] = useState('20');
+  const [currency, setCurrency] = useState(preferredCurrency);
+  const [quote, setQuote] = useState(null);
   const [buying, setBuying] = useState(false);
   const [success, setSuccess] = useState(null);
 
@@ -46,7 +60,14 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
     api.payments.giftCardMall()
       .then((r) => {
         if (cancelled) return;
+        const supported = Array.isArray(r.currencies) && r.currencies.length ? r.currencies : ['NGN'];
         setBrands(r.brands || []);
+        setCurrencies(supported);
+        setCurrency((current) => {
+          const preferred = preferredCurrency();
+          if (supported.includes(current)) return current;
+          return supported.includes(preferred) ? preferred : r.defaultCurrency || 'NGN';
+        });
         setError('');
       })
       .catch(() => {
@@ -60,9 +81,25 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
     };
   }, [isOpen]);
 
+  useEffect(() => {
+    if (!isOpen || !selected?.sellable || !PRESETS.includes(Number(amount))) return;
+    let cancelled = false;
+    api.payments.giftCardQuote({ amountCents: Math.round(Number(amount) * 100), currency })
+      .then((r) => {
+        if (!cancelled) setQuote(r);
+      })
+      .catch(() => {
+        if (!cancelled) setQuote(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, selected, amount, currency]);
+
   const handleClose = () => {
     setSelected(null);
     setSuccess(null);
+    setQuote(null);
     setBuying(false);
     setAmount('20');
     onClose();
@@ -71,6 +108,7 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
   const openBrand = (brand) => {
     setSelected(brand);
     setSuccess(null);
+    setQuote(null);
     setAmount('20');
   };
 
@@ -87,10 +125,18 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
     const amountCents = Math.round(value * 100);
     setBuying(true);
     try {
-      const res = await api.payments.purchaseGiftCard({ brandId: selected.id, amountCents });
+      const res = await api.payments.purchaseGiftCard({ brandId: selected.id, amountCents, currency });
+      const chargeAmountMinor = res.chargeAmountMinor ?? quote?.chargeAmountMinor;
+      const creditCurrency = res.creditCurrency || quote?.creditCurrency || 'NGN';
       if (res.paid) {
-        setSuccess({ amountCents: res.amountCents, creditCents: res.creditCents, demo: !!res.demo });
-        addToast(`${formatMoney(res.amountCents / 100, 'USD')} added to your store credit`, 'success');
+        setSuccess({
+          creditCents: res.creditCents ?? quote?.creditCents,
+          creditCurrency,
+          chargeAmountMinor,
+          chargeCurrency: res.currency,
+          demo: !!res.demo,
+        });
+        addToast(`${formatPrice((res.creditCents ?? 0) / 100, creditCurrency)} added to your store credit`, 'success');
         onPurchased?.();
         setBuying(false);
         return;
@@ -98,7 +144,7 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
       payWithCard({
         publicKey: res.publicKey,
         email: user?.email,
-        amountCents: res.amountCents,
+        amountCents: chargeAmountMinor,
         currency: res.currency,
         reference: res.reference,
         accessCode: res.accessCode,
@@ -107,8 +153,10 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
           try {
             const verified = await api.payments.verifyGiftCardPurchase(reference);
             setSuccess({
-              amountCents: verified.card?.original_cents || res.amountCents,
-              creditCents: verified.creditCents,
+              creditCents: verified.card?.original_cents ?? res.creditCents,
+              creditCurrency,
+              chargeAmountMinor,
+              chargeCurrency: res.currency,
               demo: false,
             });
             addToast('Gift card purchase complete', 'success');
@@ -153,9 +201,11 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
           </p>
           {success ? (
             <div className="gcm-success">
-              <strong>{formatMoney(success.amountCents / 100, 'USD')} added to your store credit</strong>
+              <strong>
+                {formatPrice((success.creditCents || 0) / 100, success.creditCurrency || 'NGN')} added to your store credit
+              </strong>
               <span>
-                New balance: {formatMoney(success.creditCents / 100, 'USD')}
+                Charged {formatMoney((success.chargeAmountMinor || 0) / 100, success.chargeCurrency || currency)}
                 {success.demo ? ' (demo payment)' : ''}
               </span>
               <button type="button" className="btn-primary" onClick={handleClose}>Done</button>
@@ -163,7 +213,7 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
           ) : selected.sellable ? (
             <div className="gcm-buy">
               <h4>TradeHub Gift Card</h4>
-              <p>Choose a USD value. The full amount is added to your TradeHub store credit instantly.</p>
+              <p>Choose a USD value. We convert it at the current TradeHub FX rate and add the equivalent store credit instantly.</p>
               <div className="gcm-presets">
                 {PRESETS.map((preset) => (
                   <button
@@ -176,8 +226,43 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
                   </button>
                 ))}
               </div>
-              <button type="button" className="btn-primary gcm-buy-btn" disabled={buying} onClick={handleBuy}>
-                {buying ? 'Processing...' : `Buy for ${formatMoney(Number(amount) || 0, 'USD')}`}
+              {currencies.length > 1 && (
+                <label className="gcm-currency-row" htmlFor="gift-card-currency">
+                  <span>Pay with</span>
+                  <select
+                    id="gift-card-currency"
+                    value={currency}
+                    onChange={(event) => setCurrency(event.target.value)}
+                  >
+                    {currencies.map((code) => (
+                      <option key={code} value={code}>
+                        {getCurrency(code)?.name || code} ({code})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {quote && (
+                <div className="gcm-quote">
+                  <div>
+                    <strong>You pay {formatMoney(quote.chargeAmountMinor / 100, quote.currency)}</strong>
+                    <span>{formatPrice(quote.creditCents / 100, quote.creditCurrency)} store credit</span>
+                  </div>
+                  {quote.fxSpreadCents > 0 && (
+                    <small>Includes {formatMoney(quote.fxSpreadCents / 100, quote.currency)} FX spread</small>
+                  )}
+                  {quote.requestedCurrency !== quote.currency && (
+                    <small>Charged in {quote.currency}; {quote.requestedCurrency} is settled at the NGN equivalent.</small>
+                  )}
+                </div>
+              )}
+              <button
+                type="button"
+                className="btn-primary gcm-buy-btn"
+                disabled={buying || !quote}
+                onClick={handleBuy}
+              >
+                {buying ? 'Processing...' : quote ? `Buy for ${formatMoney(quote.chargeAmountMinor / 100, quote.currency)}` : 'Loading quote...'}
               </button>
             </div>
           ) : (

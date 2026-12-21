@@ -240,6 +240,7 @@ export const api = {
     redeemGiftCard: (code) => request('/payments/gift-cards/redeem', { method: 'POST', body: JSON.stringify({ code }) }),
     giftCardBrands: () => request('/payments/gift-cards/brands'),
     giftCardMall: () => request('/payments/gift-cards/mall'),
+    giftCardQuote: (data) => request('/payments/gift-cards/quote', { method: 'POST', body: JSON.stringify(data) }),
     purchaseGiftCard: (data) => request('/payments/gift-cards/purchase-intent', { method: 'POST', body: JSON.stringify(data) }),
     verifyGiftCardPurchase: (reference) => request(`/payments/gift-cards/purchase/verify/${reference}`, { method: 'POST' }),
     submitGiftCardDesign: (data) => request('/payments/gift-cards/designs', { method: 'POST', body: JSON.stringify(data) }),

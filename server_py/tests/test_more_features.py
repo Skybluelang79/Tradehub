@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from app import config, db
 from app.main import app
 from app.realtime import _format_call_summary
+from app.routers import payouts
 
 client = TestClient(app)
 
@@ -94,6 +95,47 @@ def test_payout_request_cancel_flow():
     cancelled = client.post(f"/api/payouts/{payout_id}/cancel", headers=auth(token))
     assert cancelled.status_code == 200
     assert cancelled.json()["success"] is True
+
+
+def test_payout_schema_has_live_columns():
+    columns = {row["name"] for row in db.all("PRAGMA table_info(payouts)")}
+    assert {"amount_cents", "net_amount_cents", "fee_cents", "instant"} <= columns
+
+
+def test_payout_process_claims_and_rolls_back_on_error(monkeypatch):
+    token, user = signup("Payout Process")
+    payout_id = str(uuid.uuid4())
+    db.run(
+        "INSERT INTO payouts (id, user_id, amount_cents, net_amount_cents, fee_cents, instant, method, method_details, status) "
+        "VALUES (?, ?, ?, ?, ?, 0, 'bank', ?, 'pending')",
+        (payout_id, user["id"], 5000, 4750, 250, '{"accountNumber":"0123456789","bankCode":"058"}'),
+    )
+    monkeypatch.setattr(payouts, "is_paystack_configured", lambda: True)
+    monkeypatch.setattr(
+        payouts.paystack,
+        "create_transfer_recipient",
+        lambda **kwargs: {"recipient_code": "RCP-test"},
+    )
+
+    def fail_transfer(**kwargs):
+        raise payouts.PaystackError("transfer failed", status=502)
+
+    monkeypatch.setattr(payouts.paystack, "initiate_transfer", fail_transfer)
+    failed = client.post(f"/api/payouts/{payout_id}/process", headers=auth(admin_token()))
+    assert failed.status_code == 502
+    row = db.get("SELECT status, admin_notes FROM payouts WHERE id = ?", (payout_id,))
+    assert row["status"] == "pending"
+    assert row["admin_notes"]
+
+    monkeypatch.setattr(
+        payouts.paystack,
+        "initiate_transfer",
+        lambda **kwargs: {"transfer_code": "TRF-test"},
+    )
+    processed = client.post(f"/api/payouts/{payout_id}/process", headers=auth(admin_token()))
+    assert processed.status_code == 200, processed.text
+    assert processed.json()["payout"]["status"] == "approved"
+    assert processed.json()["payout"]["transfer_code"] == "TRF-test"
 
 
 # ---- Gift cards ---------------------------------------------------------------

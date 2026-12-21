@@ -229,6 +229,58 @@
   color: var(--accent);
 }
 
+.gcm-currency-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.gcm-currency-row select {
+  flex: 1;
+  max-width: 220px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.gcm-quote {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.gcm-quote div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gcm-quote strong,
+.gcm-quote span {
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.gcm-quote span {
+  color: var(--accent);
+}
+
+.gcm-quote small {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
 .gcm-buy-btn {
   width: 100%;
 }

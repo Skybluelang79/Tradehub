@@ -6,7 +6,16 @@ import uuid
 from fastapi import APIRouter, Body, Depends, HTTPException
 
 from .. import config, db
-from ..currencies import convert, format_money
+from ..currencies import (
+    DEFAULT_CURRENCY,
+    PAYSTACK_CURRENCIES,
+    USD_RATES,
+    convert,
+    format_money,
+    is_paystack_currency,
+    is_valid_currency,
+    normalize_currency,
+)
 from ..datetime_util import parse_iso, utc_now
 from ..deps import require_admin, require_user
 from ..notifications import notify
@@ -52,6 +61,46 @@ def _round_number(value):
     except (TypeError, ValueError):
         return None
     return int(number + 0.5) if number >= 0 else -int(-number + 0.5)
+
+
+def _row_value(row, key, default=None):
+    try:
+        value = row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+    return default if value is None else value
+
+
+def _platform_float(key, default):
+    try:
+        row = db.get("SELECT value FROM platform_settings WHERE key = ?", (key,))
+        return float(row["value"]) if row else float(default)
+    except Exception:
+        return float(default)
+
+
+def gift_card_quote(amount_cents, currency=None):
+    requested = normalize_currency(currency) if is_valid_currency(currency) else DEFAULT_CURRENCY
+    settlement = requested if is_paystack_currency(requested) else DEFAULT_CURRENCY
+    credit_cents = int(round(convert(amount_cents / 100, "USD", DEFAULT_CURRENCY) * 100))
+    base_cents = int(round(convert(amount_cents / 100, "USD", settlement) * 100))
+    spread_percent = max(0.0, _platform_float("fx_spread_percent", config.FX_SPREAD_PERCENT))
+    spread_cents = int(round(base_cents * spread_percent / 100)) if settlement != "USD" else 0
+    charge_cents = base_cents + spread_cents
+    return {
+        "amountCents": amount_cents,
+        "faceCurrency": "USD",
+        "requestedCurrency": requested,
+        "currency": settlement,
+        "creditCents": credit_cents,
+        "creditCurrency": DEFAULT_CURRENCY,
+        "baseAmountCents": base_cents,
+        "fxSpreadCents": spread_cents,
+        "chargeCents": charge_cents,
+        "chargeAmountMinor": to_minor_units(charge_cents / 100, settlement),
+        "fxRate": USD_RATES.get(settlement, 1) / USD_RATES.get("USD", 1),
+        "spreadPercent": spread_percent,
+    }
 
 
 def seed_default_brands():
@@ -106,21 +155,23 @@ def complete_gift_card_purchase(purchase_id):
         brand_name = brand["name"] if brand else TRADEHUB_BRAND_NAME
         card_id = str(uuid.uuid4())
         code = generate_gift_code("TRADE")
+        credit_cents = int(_row_value(purchase, "credit_cents", 0) or 0) or int(purchase["amount_cents"])
         db.run(
             "INSERT INTO gift_cards (id, code, brand_id, card_type, original_cents, purchase_cents, "
-            "balance_cents, note, status, redeemed_by, redeemed_at, sold_to, sold_at, payment_reference) "
-            "VALUES (?, ?, ?, 'digital', ?, ?, 0, 'Purchased in Gift Mall', 'redeemed', ?, "
+            "balance_cents, currency, face_amount_cents, face_currency, note, status, redeemed_by, "
+            "redeemed_at, sold_to, sold_at, payment_reference) "
+            "VALUES (?, ?, ?, 'digital', ?, ?, 0, ?, ?, 'USD', 'Purchased in Gift Mall', 'redeemed', ?, "
             "datetime('now'), ?, datetime('now'), ?)",
             (
-                card_id, code, purchase["brand_id"], purchase["amount_cents"],
-                purchase["amount_cents"], purchase["user_id"], purchase["user_id"],
-                purchase["reference"],
+                card_id, code, purchase["brand_id"], credit_cents, credit_cents,
+                DEFAULT_CURRENCY, purchase["amount_cents"], purchase["user_id"],
+                purchase["user_id"], purchase["reference"],
             ),
         )
         get_wallet(purchase["user_id"])
         db.run(
             "UPDATE wallets SET credit_cents = credit_cents + ?, updated_at = datetime('now') WHERE user_id = ?",
-            (purchase["amount_cents"], purchase["user_id"]),
+            (credit_cents, purchase["user_id"]),
         )
         db.run(
             "UPDATE gift_card_purchases SET status = 'completed', card_id = ?, completed_at = datetime('now') "
@@ -131,7 +182,7 @@ def complete_gift_card_purchase(purchase_id):
         purchase["user_id"],
         "payment",
         "Gift Card Credited",
-        f"{format_money(purchase['amount_cents'] / 100, 'USD')} was added to your store credit from your {brand_name} purchase.",
+        f"{format_money(credit_cents / 100, DEFAULT_CURRENCY)} was added to your store credit from your {brand_name} purchase.",
     )
     return db.get(
         "SELECT g.*, b.name as brand_name, b.front_image as brand_front_image, b.back_image as brand_back_image "
@@ -260,6 +311,9 @@ def gift_card_mall():
         "brands": brands,
         "canSubmit": True,
         "denominationsCents": GIFT_CARD_DENOMINATIONS_CENTS,
+        "currencies": PAYSTACK_CURRENCIES,
+        "defaultCurrency": DEFAULT_CURRENCY,
+        "faceCurrency": "USD",
     }
 
 
@@ -493,6 +547,15 @@ def redeem(code_card: dict = Body(...), user: dict = Depends(require_user)):
     }
 
 
+@router.post("/quote")
+def gift_card_purchase_quote(body: dict = Body(...)):
+    amount = _round_number(body.get("amountCents"))
+    if amount not in GIFT_CARD_DENOMINATIONS_CENTS:
+        values = ", ".join(format_money(value / 100, "USD") for value in GIFT_CARD_DENOMINATIONS_CENTS)
+        raise HTTPException(status_code=400, detail={"error": f"Choose a fixed gift card value: {values}"})
+    return gift_card_quote(amount, body.get("currency"))
+
+
 @router.post("/purchase-intent")
 def purchase_gift_card_intent(body: dict = Body(...), user: dict = Depends(require_user)):
     brand_id = body.get("brandId")
@@ -509,12 +572,17 @@ def purchase_gift_card_intent(body: dict = Body(...), user: dict = Depends(requi
         raise HTTPException(status_code=400, detail={"error": f"Choose a fixed gift card value: {values}"})
 
     purchase_id = str(uuid.uuid4())
-    currency = paystack.DEFAULT_CURRENCY
-    charge_minor = to_minor_units(convert(amount / 100, "USD", currency), currency)
+    quote = gift_card_quote(amount, body.get("currency"))
+    currency = quote["currency"]
+    charge_minor = quote["chargeAmountMinor"]
     db.run(
-        "INSERT INTO gift_card_purchases (id, user_id, brand_id, amount_cents, charge_amount_minor, "
-        "currency, reference, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')",
-        (purchase_id, user["id"], brand["id"], amount, charge_minor, currency, purchase_id),
+        "INSERT INTO gift_card_purchases (id, user_id, brand_id, amount_cents, credit_cents, "
+        "charge_amount_minor, fx_spread_cents, fx_rate, currency, requested_currency, reference, status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
+        (
+            purchase_id, user["id"], brand["id"], amount, quote["creditCents"], charge_minor,
+            quote["fxSpreadCents"], quote["fxRate"], currency, quote["requestedCurrency"], purchase_id,
+        ),
     )
 
     if not is_paystack_configured():
@@ -534,7 +602,11 @@ def purchase_gift_card_intent(body: dict = Body(...), user: dict = Depends(requi
             "reference": reference,
             "amountCents": amount,
             "currency": currency,
-            "creditCents": get_wallet(user["id"])["credit_cents"],
+            "chargeAmountMinor": charge_minor,
+            "creditCents": quote["creditCents"],
+            "creditCurrency": quote["creditCurrency"],
+            "fxSpreadCents": quote["fxSpreadCents"],
+            "fxRate": quote["fxRate"],
             "card": card,
         }
 
@@ -564,6 +636,11 @@ def purchase_gift_card_intent(body: dict = Body(...), user: dict = Depends(requi
         "publicKey": PAYSTACK_PUBLIC_KEY,
         "amountCents": amount,
         "currency": currency,
+        "chargeAmountMinor": charge_minor,
+        "creditCents": quote["creditCents"],
+        "creditCurrency": quote["creditCurrency"],
+        "fxSpreadCents": quote["fxSpreadCents"],
+        "fxRate": quote["fxRate"],
         "status": "awaiting_payment",
     }
 
@@ -609,6 +686,14 @@ def verify_gift_card_purchase(reference: str, user: dict = Depends(require_user)
                 status_code=400,
                 detail={"error": f"Payment not successful ({verified.get('status') or 'unknown'})"},
             )
+        verified_minor = _round_number(verified.get("amount"))
+        expected_minor = int(_row_value(purchase, "charge_amount_minor", 0) or 0)
+        if verified_minor is not None and expected_minor > 0 and verified_minor < expected_minor:
+            raise HTTPException(status_code=402, detail={"error": "Payment amount does not match this gift card"})
+        verified_currency = normalize_currency(verified.get("currency") or "")
+        expected_currency = str(_row_value(purchase, "currency", DEFAULT_CURRENCY) or DEFAULT_CURRENCY)
+        if verified_currency and verified_currency != expected_currency:
+            raise HTTPException(status_code=402, detail={"error": "Payment currency does not match this gift card"})
 
     card = complete_gift_card_purchase(purchase["id"])
     return {

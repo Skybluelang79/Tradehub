@@ -4,6 +4,21 @@ DEFAULT_CURRENCY = "NGN"
 # domiciliary settlement account is configured on the merchant dashboard.
 PAYSTACK_CURRENCIES = ["NGN", "GHS", "KES", "ZAR", "UGX", "USD"]
 
+GLOBAL_CURRENCIES = [
+    {"code": "USD", "symbol": "$"},
+    {"code": "EUR", "symbol": "€"},
+    {"code": "GBP", "symbol": "£"},
+    {"code": "CAD", "symbol": "CA$"},
+    {"code": "AUD", "symbol": "AU$"},
+    {"code": "JPY", "symbol": "¥"},
+    {"code": "CHF", "symbol": "CHF"},
+    {"code": "CNY", "symbol": "¥"},
+    {"code": "INR", "symbol": "₹"},
+    {"code": "SGD", "symbol": "S$"},
+    {"code": "HKD", "symbol": "HK$"},
+    {"code": "NZD", "symbol": "NZ$"},
+]
+
 AFRICAN_CURRENCIES = [
     {"code": "USD", "symbol": "$"},
     {"code": "AOA", "symbol": "Kz"},
@@ -50,6 +65,8 @@ AFRICAN_CURRENCIES = [
 
 USD_RATES = {
     "USD": 1,
+    "EUR": 0.92, "GBP": 0.79, "CAD": 1.38, "AUD": 1.52, "JPY": 149.5,
+    "CHF": 0.88, "CNY": 7.24, "INR": 83.5, "SGD": 1.34, "HKD": 7.82, "NZD": 1.64,
     "AOA": 915, "BIF": 2900, "BWP": 13.5, "CDF": 2850, "CVE": 102, "DJF": 177.7,
     "DZD": 133, "EGP": 48, "ERN": 15, "ETB": 130, "GHS": 10.5, "GMD": 70, "GNF": 8600,
     "KES": 129, "KMF": 455, "LRD": 197, "LSL": 18, "LYD": 4.8, "MAD": 9.2, "MGA": 4400,
@@ -58,7 +75,7 @@ USD_RATES = {
     "UGX": 3650, "XAF": 605, "XOF": 605, "ZAR": 18, "ZMW": 28, "ZWG": 13.5,
 }
 
-_BY_CODE = {c["code"]: c for c in AFRICAN_CURRENCIES}
+_BY_CODE = {c["code"]: c for c in AFRICAN_CURRENCIES + GLOBAL_CURRENCIES}
 
 
 def normalize_currency(code):
@@ -90,7 +107,7 @@ def convert(amount, from_cur, to_cur):
     dst = normalize_currency(to_cur) if is_valid_currency(to_cur) else None
     if not dst or src == dst:
         return value
-    return round((value * USD_RATES[src]) / USD_RATES[dst], 2)
+    return round((value * USD_RATES[dst]) / USD_RATES[src], 2)
 
 
 def format_money(amount, currency=DEFAULT_CURRENCY):

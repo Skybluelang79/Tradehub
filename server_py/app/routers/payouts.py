@@ -254,6 +254,15 @@ def process_payout(payout_id: str, admin: dict = Depends(require_admin)):
     if not is_paystack_configured():
         raise HTTPException(status_code=503, detail={"error": "Payments are not configured"})
 
+    claim = db.run(
+        "UPDATE payouts SET status = 'processing', admin_notes = COALESCE(admin_notes, ''), processed_at = datetime('now') "
+        "WHERE id = ? AND status IN ('pending', 'approved')",
+        (payout_id,),
+    )
+    if not claim.get("changes"):
+        raise HTTPException(status_code=409, detail={"error": "Payout is already being processed"})
+    payout = db.get("SELECT * FROM payouts WHERE id = ?", (payout_id,))
+
     try:
         details = json.loads(payout.get("method_details") or "{}")
     except (TypeError, ValueError):
@@ -275,13 +284,28 @@ def process_payout(payout_id: str, admin: dict = Depends(require_admin)):
             reference=payout["id"],
             reason="TradeHub payout",
         )
+        transfer_code = (transfer or {}).get("transfer_code") or (transfer or {}).get("id")
+        db.run(
+            "UPDATE payouts SET recipient_code = ?, transfer_code = ?, provider_ref = ?, status = 'approved' "
+            "WHERE id = ? AND status = 'processing'",
+            (recipient_code, transfer_code, transfer_code, payout["id"]),
+        )
+    except HTTPException as err:
+        db.run(
+            "UPDATE payouts SET status = 'pending', admin_notes = ? WHERE id = ? AND status = 'processing'",
+            (str(err.detail)[:500], payout["id"]),
+        )
+        raise
     except PaystackError as err:
+        db.run(
+            "UPDATE payouts SET status = 'pending', admin_notes = ? WHERE id = ? AND status = 'processing'",
+            (str(err)[:500], payout["id"]),
+        )
         raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
-
-    transfer_code = (transfer or {}).get("transfer_code") or (transfer or {}).get("id")
-    db.run(
-        "UPDATE payouts SET recipient_code = ?, transfer_code = ?, provider_ref = ?, status = 'approved' "
-        "WHERE id = ?",
-        (recipient_code, transfer_code, transfer_code, payout["id"]),
-    )
+    except Exception as err:
+        db.run(
+            "UPDATE payouts SET status = 'pending', admin_notes = ? WHERE id = ? AND status = 'processing'",
+            (f"Processing failed: {str(err)[:400]}", payout["id"]),
+        )
+        raise
     return {"success": True, "payout": db.get("SELECT * FROM payouts WHERE id = ?", (payout["id"],))}

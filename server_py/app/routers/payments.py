@@ -458,6 +458,11 @@ def insert_transaction(*, txn_id, item, amount, currency, buyer_id, seller_id, m
     )
     image = image["url"] if image else ""
     bank = bank or {}
+    if status == "pending" and not reserve_item(item["id"], variant_option_id, quantity):
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "This item is no longer available"},
+        )
     db.run(
         """
         INSERT INTO transactions (id, item_id, item_title, item_image, amount, currency, buyer_id,
@@ -485,8 +490,6 @@ def insert_transaction(*, txn_id, item, amount, currency, buyer_id, seller_id, m
             1 if kyc_gate_required else 0, 1 if kyc_gate_passed else 0, fraud_flags_json or "[]",
         ),
     )
-    if status == "pending":
-        reserve_item(item["id"], variant_option_id, quantity)
     log_payment_event(
         txn_id, buyer_id, "transaction_created",
         f"Transaction created with {method} ({status})", "info",
@@ -560,27 +563,42 @@ def calculate_credit(user_id, gift_card_code, amount_cents):
 def apply_credit(user_id, gift_card, credit_cents):
     if not credit_cents or credit_cents <= 0:
         return
-    remaining = credit_cents
-    if gift_card:
-        card_use = min(gift_card["balance_cents"], remaining)
-        remaining -= card_use
-        new_balance = gift_card["balance_cents"] - card_use
-        if new_balance <= 0:
-            db.run(
-                "UPDATE gift_cards SET status = 'redeemed', balance_cents = 0, redeemed_by = ?, redeemed_at = datetime('now') WHERE id = ?",
-                (user_id, gift_card["id"]),
+    with db.transaction():
+        remaining = credit_cents
+        if gift_card:
+            card_use = min(int(gift_card["balance_cents"]), remaining)
+            if card_use > 0:
+                claimed = db.run(
+                    "UPDATE gift_cards SET balance_cents = balance_cents - ?, updated_at = datetime('now') "
+                    "WHERE id = ? AND status = 'active' AND balance_cents >= ?",
+                    (card_use, gift_card["id"], card_use),
+                )
+                if not claimed.get("changes"):
+                    raise HTTPException(
+                        status_code=402,
+                        detail={"error": "Gift card balance is no longer available"},
+                    )
+                remaining -= card_use
+                after = db.get(
+                    "SELECT balance_cents FROM gift_cards WHERE id = ?", (gift_card["id"],)
+                )
+                if after and int(after["balance_cents"]) <= 0:
+                    db.run(
+                        "UPDATE gift_cards SET status = 'redeemed', balance_cents = 0, "
+                        "redeemed_by = ?, redeemed_at = datetime('now') WHERE id = ? AND status = 'active'",
+                        (user_id, gift_card["id"]),
+                    )
+        if remaining > 0:
+            get_wallet(user_id)
+            claimed = db.run(
+                "UPDATE wallets SET credit_cents = credit_cents - ?, updated_at = datetime('now') "
+                "WHERE user_id = ? AND credit_cents >= ?",
+                (remaining, user_id, remaining),
             )
-        else:
-            db.run(
-                "UPDATE gift_cards SET balance_cents = ?, updated_at = datetime('now') WHERE id = ?",
-                (new_balance, gift_card["id"]),
-            )
-    if remaining > 0:
-        get_wallet(user_id)
-        db.run(
-            "UPDATE wallets SET credit_cents = credit_cents - ?, updated_at = datetime('now') WHERE user_id = ?",
-            (remaining, user_id),
-        )
+            if not claimed.get("changes"):
+                raise HTTPException(
+                    status_code=402, detail={"error": "Insufficient store credit"}
+                )
 
 
 def restore_credit(user_id, credit_cents):
@@ -2398,59 +2416,67 @@ def refund_txn(txn, opts=None):
     currency = txn.get("currency") or DEFAULT_CURRENCY
     gateway_cents = 0
 
-    if not opts.get("skip_gateway") and txn.get("paystack_reference") \
-            and not str(txn["paystack_reference"]).startswith("demo_") and is_paystack_configured():
-        gateway_cents = refund_gateway_cents(txn)
-        amount_minor = to_minor_units(gateway_cents / 100, currency)
-        if amount_minor > 0:
-            try:
-                paystack.refund(
-                    txn["paystack_reference"],
-                    amount_minor=amount_minor,
-                    currency=currency,
+    with db.transaction():
+        claim = db.run(
+            "UPDATE transactions SET status = 'refunded' WHERE id = ? AND status != 'refunded'",
+            (txn["id"],),
+        )
+        if not claim.get("changes"):
+            return False
+
+        if not opts.get("skip_gateway") and txn.get("paystack_reference") \
+                and not str(txn["paystack_reference"]).startswith("demo_") and is_paystack_configured():
+            gateway_cents = refund_gateway_cents(txn)
+            amount_minor = to_minor_units(gateway_cents / 100, currency)
+            if amount_minor > 0:
+                try:
+                    paystack.refund(
+                        txn["paystack_reference"],
+                        amount_minor=amount_minor,
+                        currency=currency,
+                    )
+                except Exception as err:
+                    logger.error("Paystack refund failed for %s: %s", txn["id"], err)
+                    log_payment_event(txn["id"], txn["buyer_id"], "refund_gateway_error", str(err), "error")
+                    raise
+
+        if credit_cents > 0:
+            restore_credit(txn["buyer_id"], credit_cents)
+        elif txn["method"] in ("credit", "gift_card"):
+            credit_cents = round(txn["amount"] * 100)
+            restore_credit(txn["buyer_id"], credit_cents)
+
+        if was_completed:
+            w = db.get("SELECT * FROM wallets WHERE user_id = ?", (txn["seller_id"],))
+            if w and (w["lifetime_cents"] > 0 or w["available_cents"] > 0):
+                amount_cents = round(convert(txn["amount"], currency, DEFAULT_CURRENCY) * 100)
+                item = db.get("SELECT category FROM items WHERE id = ?", (txn["item_id"],))
+                fee_rate = float(txn.get("fee_rate") or 0) or get_fee_rate_for_seller(txn["seller_id"], item)
+                fee_cents = round(amount_cents * fee_rate)
+                net_cents = amount_cents - fee_cents
+                available = max(0, w["available_cents"] - net_cents)
+                lifetime = max(0, w["lifetime_cents"] - net_cents)
+                db.run(
+                    "UPDATE wallets SET available_cents = ?, lifetime_cents = ?, updated_at = datetime('now') WHERE user_id = ?",
+                    (available, lifetime, txn["seller_id"]),
                 )
-            except Exception as err:
-                logger.error("Paystack refund failed for %s: %s", txn["id"], err)
-                log_payment_event(txn["id"], txn["buyer_id"], "refund_gateway_error", str(err), "error")
-                raise
+            if txn.get("promo_code"):
+                release_promo(txn["promo_code"])
 
-    if credit_cents > 0:
-        restore_credit(txn["buyer_id"], credit_cents)
-    elif txn["method"] in ("credit", "gift_card"):
-        credit_cents = round(txn["amount"] * 100)
-        restore_credit(txn["buyer_id"], credit_cents)
-
-    if was_completed:
-        w = db.get("SELECT * FROM wallets WHERE user_id = ?", (txn["seller_id"],))
-        if w and (w["lifetime_cents"] > 0 or w["available_cents"] > 0):
-            amount_cents = round(convert(txn["amount"], currency, DEFAULT_CURRENCY) * 100)
-            item = db.get("SELECT category FROM items WHERE id = ?", (txn["item_id"],))
-            fee_rate = float(txn.get("fee_rate") or 0) or get_fee_rate_for_seller(txn["seller_id"], item)
-            fee_cents = round(amount_cents * fee_rate)
-            net_cents = amount_cents - fee_cents
-            available = max(0, w["available_cents"] - net_cents)
-            lifetime = max(0, w["lifetime_cents"] - net_cents)
-            db.run(
-                "UPDATE wallets SET available_cents = ?, lifetime_cents = ?, updated_at = datetime('now') WHERE user_id = ?",
-                (available, lifetime, txn["seller_id"]),
-            )
-        if txn.get("promo_code"):
-            release_promo(txn["promo_code"])
-
-    db.run(
-        "UPDATE transactions SET status = 'refunded', completed_at = NULL, refunded_cents = ? WHERE id = ?",
-        (credit_cents + gateway_cents, txn["id"]),
-    )
-    if not opts.get("keep_item_sold"):
-        restore_item_stock(txn["item_id"], txn.get("variant_option_id"), txn.get("quantity") or 1)
-        db.run("UPDATE items SET status = 'active' WHERE id = ?", (txn["item_id"],))
-    log_payment_event(
-        txn["id"], txn["buyer_id"], "refund_completed", "Transaction refunded", "info",
-        {"reason": opts.get("reason") or opts.get("resolution") or ""},
-    )
-    if txn.get("order_id"):
-        orders_service.sync_order_payment_state(txn["order_id"])
-    return True
+        db.run(
+            "UPDATE transactions SET status = 'refunded', completed_at = NULL, refunded_cents = ? WHERE id = ?",
+            (credit_cents + gateway_cents, txn["id"]),
+        )
+        if not opts.get("keep_item_sold"):
+            restore_item_stock(txn["item_id"], txn.get("variant_option_id"), txn.get("quantity") or 1)
+            db.run("UPDATE items SET status = 'active' WHERE id = ?", (txn["item_id"],))
+        log_payment_event(
+            txn["id"], txn["buyer_id"], "refund_completed", "Transaction refunded", "info",
+            {"reason": opts.get("reason") or opts.get("resolution") or ""},
+        )
+        if txn.get("order_id"):
+            orders_service.sync_order_payment_state(txn["order_id"])
+        return True
 
 
 def settle_awaiting_transactions(txns):
@@ -2561,13 +2587,24 @@ def refund_payment(txn_id: str, user: dict = Depends(require_user)):
     txn = db.get("SELECT * FROM transactions WHERE id = ?", (txn_id,))
     if not txn:
         raise HTTPException(status_code=404, detail={"error": "Transaction not found"})
-    if txn["seller_id"] != user["id"] and txn["buyer_id"] != user["id"] and not user.get("isAdmin"):
+    is_admin = bool(user.get("isAdmin"))
+    is_seller = txn["seller_id"] == user["id"]
+    is_buyer = txn["buyer_id"] == user["id"]
+    if not (is_admin or is_seller or is_buyer):
         raise HTTPException(status_code=403, detail={"error": "Not authorized"})
+    if txn["status"] not in ("pending", "awaiting_payment", "completed"):
+        raise HTTPException(status_code=400, detail={"error": "This transaction cannot be refunded"})
+    if is_buyer and not (is_seller or is_admin) and txn["status"] == "completed":
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Completed payments can only be refunded by the seller or an admin"},
+        )
     try:
-        refund_txn(txn)
+        refunded = refund_txn(txn)
     except PaystackError as err:
         raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
-    notify(txn["buyer_id"], "system", "Payment Refunded", f"Payment for \"{txn['item_title']}\" has been refunded.")
+    if refunded:
+        notify(txn["buyer_id"], "system", "Payment Refunded", f"Payment for \"{txn['item_title']}\" has been refunded.")
     return {"success": True}
 
 
