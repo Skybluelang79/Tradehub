@@ -4,8 +4,8 @@ import uuid
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
-from .. import commerce, config, db, orders_service
-from ..currencies import convert, DEFAULT_CURRENCY, is_paystack_currency, is_valid_currency
+from .. import commerce, config, db, orders_service, payment_providers
+from ..currencies import convert, DEFAULT_CURRENCY, is_paystack_currency, is_valid_currency, normalize_currency, USD_RATES
 from ..datetime_util import parse_iso, utc_now
 from ..deps import require_admin, require_user
 from ..email import send_notification_email
@@ -60,10 +60,79 @@ def normalize_payment_method(method):
     return "card"
 
 
+def external_payment_provider(method):
+    if normalize_payment_method(method) != "mobile_money":
+        return None
+    preferred = str(
+        platform_setting("mobile_money_provider", getattr(config, "PAYMENT_MOBILE_MONEY_PROVIDER", "auto")) or "auto"
+    ).lower()
+    if preferred == "flutterwave" and payment_providers.flutterwave.configured():
+        return payment_providers.flutterwave
+    if preferred == "fincra" and payment_providers.fincra.configured():
+        return payment_providers.fincra
+    if preferred != "auto":
+        return None
+    return payment_providers.provider_for(method)
+
+
+def initialize_external_checkout(provider, *, amount_cents, currency, email, reference, meta):
+    try:
+        return provider.initialize(
+            amount=round(amount_cents / 100, 2),
+            currency=currency,
+            email=email,
+            reference=reference,
+            redirect_url=_paystack_callback_url(),
+            payment_options=["mobile_money"] if provider.name == "fincra" else "mobilemoney",
+            meta=meta,
+            customer={"email": email},
+        )
+    except payment_providers.ProviderError as err:
+        raise HTTPException(status_code=err.status or 502, detail={"error": str(err)})
+
+
+GIFT_CARD_CATEGORIES = {c.lower() for c in (getattr(config, "GIFT_CARD_CATEGORIES", None) or ["gift_card", "gift_cards", "giftcard", "digital_gift_card"])}
+
+
+def is_gift_card_item(item):
+    cat = str((item or {}).get("category") or "").strip().lower()
+    return cat in GIFT_CARD_CATEGORIES
+
+
+def platform_setting(key, default):
+    try:
+        row = db.get("SELECT value FROM platform_settings WHERE key = ?", (key,))
+        return row["value"] if row else str(default)
+    except Exception:
+        return str(default)
+
+
+def platform_setting_float(key, default):
+    try:
+        return float(platform_setting(key, default))
+    except Exception:
+        return float(default)
+
+
+def platform_setting_int(key, default):
+    try:
+        return int(float(platform_setting(key, default)))
+    except Exception:
+        return int(default)
+
+
+def platform_setting_bool(key, default):
+    raw = platform_setting(key, "1" if default else "0").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(default)
+
+
 def platform_fee_percent():
     try:
-        row = db.get("SELECT value FROM platform_settings WHERE key = 'platform_fee_percent'")
-        v = float(row["value"]) if row else 10.0
+        v = platform_setting_float("platform_fee_percent", 10)
         if v >= 0:
             return v
     except Exception:
@@ -71,22 +140,214 @@ def platform_fee_percent():
     return 10
 
 
-def get_fee_rate_for_seller(seller_id):
+def get_fee_rate_for_seller(seller_id, item=None):
     admin_percent = platform_fee_percent()
     platform_rate = admin_percent / 100 if admin_percent >= 0 else 0.10
+    gift = is_gift_card_item(item)
     try:
         sub = db.get(
             "SELECT plan, status, trial_end, current_period_end FROM subscriptions WHERE user_id = ? LIMIT 1",
             (seller_id,),
         )
         effective_plan = get_effective_plan(sub)
+        plan = get_plan(effective_plan)
         if effective_plan != "free":
-            plan_rate = get_plan(effective_plan)["fee"]
-            if plan_rate < platform_rate:
-                return plan_rate
+            if gift:
+                return plan.get("giftCardFee", 0.015)
+            return min(plan["fee"], platform_rate)
+        if gift:
+            return platform_setting_float("gift_card_fee_percent", 3) / 100
     except Exception:
         pass
-    return platform_rate
+    return 0.03 if gift else platform_rate
+
+
+def usd_settlement_enabled():
+    env_enabled = bool(getattr(config, "PAYSTACK_USD_SETTLEMENT_ENABLED", False))
+    env_forced = str(getattr(config, "PAYSTACK_SETTLEMENT_CURRENCY", "") or "").upper().strip() == "USD"
+    admin_enabled = platform_setting_bool("usd_settlement_enabled", env_enabled or env_forced)
+    return env_enabled or env_forced or admin_enabled
+
+
+def _settlement_currency(item_currency, wants_credit, uses_promo):
+    forced = str(getattr(config, "PAYSTACK_SETTLEMENT_CURRENCY", "") or "").upper().strip()
+    if forced and is_paystack_currency(forced):
+        return forced
+    if not wants_credit and not uses_promo and usd_settlement_enabled() and is_paystack_currency(item_currency):
+        return item_currency
+    return DEFAULT_CURRENCY
+
+
+def _is_local_ngn_card(method, currency):
+    m = normalize_payment_method(method)
+    return currency == "NGN" and m in ("card", "saved_card", "bank", "bank_transfer", "ussd", "qr")
+
+
+def _is_international_card(method, currency, item_currency=None):
+    m = normalize_payment_method(method)
+    if m not in ("card", "saved_card"):
+        return False
+    # Cross-border card: buyer settles in non-local currency or card flow outside NGN/local rail.
+    if currency != "NGN":
+        return True
+    return bool(item_currency and item_currency != "NGN")
+
+
+def compute_processing_fees(*, merchandise_cents, shipping_cents, tax_cents, charge_cents, method, currency, item_currency=None):
+    """Return buyer-visible fees. Local NGN rails are absorbed (promise kept).
+
+    International card surcharge is passed to buyer. Processing-fee pass-through is
+    applied only when not explicitly local-absorbed (international/cross-border) so
+    local NGN card/bank remains fee-free to buyer.
+    """
+    total_before_fees = merchandise_cents + shipping_cents + tax_cents
+    if charge_cents <= 0:
+        return {
+            "processingFeeCents": 0,
+            "surchargeCents": 0,
+            "fxSpreadCents": 0,
+            "feeAbsorbedByPlatform": True,
+            "feeNote": "Covered by store credit/gift card.",
+        }
+
+    local_absorbed = _is_local_ngn_card(method, currency) and not _is_international_card(method, currency, item_currency)
+    m = normalize_payment_method(method)
+    processing_fee_cents = 0
+    surcharge_cents = 0
+    fx_spread_cents = 0
+
+    international_card = _is_international_card(method, currency, item_currency)
+    if local_absorbed:
+        # Absorb Paystack local fee; cap awareness is handled in reporting/reconciliation.
+        processing_fee_cents = 0
+    elif international_card:
+        # International card: pass uncapped cross-border cost as explicit surcharge (no double-count).
+        pct = platform_setting_float("international_card_surcharge_percent", getattr(config, "PAYSTACK_INTERNATIONAL_CARD_SURCHARGE_PERCENT", 3.9))
+        surcharge_cents = int(round(charge_cents * (pct / 100)))
+        processing_fee_cents = 0
+    else:
+        # Pass through provider cost on non-local/non-card-international flows.
+        if m == "bank_transfer":
+            pct = float(getattr(config, "PAYSTACK_TRANSFER_FEE_PERCENT", 1.5))
+            cap = int(round(float(getattr(config, "PAYSTACK_TRANSFER_FEE_CAP_NGN", 100)) * 100))
+            processing_fee_cents = int(round(charge_cents * (pct / 100)))
+            if currency == "NGN":
+                processing_fee_cents = min(processing_fee_cents, cap)
+        else:
+            pct = float(getattr(config, "PAYSTACK_LOCAL_CARD_FEE_PERCENT", 1.5))
+            processing_fee_cents = int(round(charge_cents * (pct / 100)))
+            if currency == "NGN":
+                cap = int(round(float(getattr(config, "PAYSTACK_LOCAL_CARD_FEE_CAP_NGN", 2000)) * 100))
+                processing_fee_cents = min(processing_fee_cents, cap)
+
+    return {
+        "processingFeeCents": max(0, processing_fee_cents),
+        "surchargeCents": max(0, surcharge_cents),
+        "fxSpreadCents": max(0, fx_spread_cents),
+        "feeAbsorbedByPlatform": local_absorbed,
+        "feeNote": "Local fees absorbed by TradeHub." if local_absorbed else "Cross-border/payment processing fees apply.",
+    }
+
+
+def compute_fx_spread_cents(*, amount_cents, item_currency, settlement_currency, enabled):
+    if not enabled or not item_currency or not settlement_currency:
+        return 0
+    if normalize_currency(item_currency) == normalize_currency(settlement_currency):
+        return 0
+    pct = platform_setting_float("fx_spread_percent", getattr(config, "FX_SPREAD_PERCENT", 2.0))
+    return max(0, int(round(amount_cents * (pct / 100))))
+
+
+def risk_hold_for_items(items, *, method, currency, is_international, buyer_id=None):
+    has_gift = any(is_gift_card_item(i) for i in (items or []))
+    card = normalize_payment_method(method) in ("card", "saved_card")
+    if has_gift and is_international and card:
+        hours = max(24, int(getattr(config, "INTERNATIONAL_DIGITAL_HOLD_HOURS", 48)))
+        return hours, "international_gift_card_hold"
+    if buyer_id and is_international and card:
+        completed = db.get(
+            "SELECT COUNT(*) AS c FROM transactions WHERE buyer_id = ? AND status = 'completed'",
+            (buyer_id,),
+        )
+        if not completed or not completed["c"]:
+            hours = max(
+                1,
+                platform_setting_int(
+                    "first_time_international_hold_hours",
+                    getattr(config, "FIRST_TIME_INTERNATIONAL_HOLD_HOURS", 48),
+                ),
+            )
+            return hours, "first_time_international_hold"
+    return 0, ""
+
+
+def amount_in_usd_cents(amount_cents, currency):
+    code = normalize_currency(currency)
+    rate = USD_RATES.get(code)
+    if not rate:
+        return int(amount_cents or 0)
+    return int(round((amount_cents or 0) / rate))
+
+
+def three_ds_required(*, method, currency, item_currency, amount_cents):
+    if not platform_setting_bool("three_ds_enabled", getattr(config, "PAYSTACK_3DS_ENABLED", True)):
+        return False
+    if normalize_payment_method(method) not in ("card", "saved_card"):
+        return False
+    minimum_usd = platform_setting_int("three_ds_min_cents_usd", getattr(config, "PAYSTACK_3DS_MIN_CENTS_USD", 10000))
+    amount_usd_cents = amount_in_usd_cents(amount_cents, currency)
+    return amount_usd_cents >= minimum_usd or _is_international_card(method, currency, item_currency)
+
+
+def kyc_gate_enabled():
+    return platform_setting_bool("kyc_gate_enabled", getattr(config, "KYC_GATE_ENABLED", True))
+
+
+def kyc_gate_required(items, *, method, currency, amount_cents, item_currency=None):
+    if not kyc_gate_enabled():
+        return False
+    min_usd_cents = platform_setting_int(
+        "kyc_gate_min_cents_usd",
+        getattr(config, "KYC_GATE_MIN_CENTS_USD", 100000),
+    )
+    amount_usd_cents = amount_in_usd_cents(amount_cents, currency)
+    sensitive = any(is_gift_card_item(i) for i in (items or []))
+    cross_border = _is_international_card(method, currency, item_currency) or (
+        item_currency and normalize_currency(item_currency) != normalize_currency(currency)
+    )
+    return bool(amount_usd_cents >= min_usd_cents or (sensitive and cross_border))
+
+
+def check_kyc_gate(user_id, items, *, method, currency, amount_cents, item_currency=None):
+    if not kyc_gate_required(items, method=method, currency=currency, amount_cents=amount_cents, item_currency=item_currency):
+        return False
+    user = db.get("SELECT identity_verified FROM users WHERE id = ?", (user_id,))
+    if not user or not user.get("identity_verified"):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "Identity verification is required for this checkout",
+                "kycRequired": True,
+            },
+        )
+    return True
+
+
+def fee_breakdown(checkout):
+    return {
+        "subtotalCents": checkout.get("subtotal_cents", checkout.get("merchandise_cents", 0)),
+        "merchandiseCents": checkout.get("merchandise_cents", 0),
+        "shippingCents": checkout.get("shipping_cents", 0),
+        "taxCents": checkout.get("tax_cents", 0),
+        "discountCents": round((checkout.get("promo_discount") or 0) * 100),
+        "creditCents": checkout.get("credit_cents", 0),
+        "fxSpreadCents": checkout.get("fx_spread_cents", 0),
+        "processingFeeCents": checkout.get("processing_fee_cents", 0),
+        "surchargeCents": checkout.get("surcharge_cents", 0),
+        "totalCents": checkout.get("amount_cents", checkout.get("total_cents", 0)),
+        "chargeCents": checkout.get("charge_cents", 0),
+        "currency": checkout.get("currency", DEFAULT_CURRENCY),
+    }
 
 
 def reserve_item(item_id, variant_option_id=None, quantity=1):
@@ -187,7 +448,11 @@ def get_wallet(user_id):
 def insert_transaction(*, txn_id, item, amount, currency, buyer_id, seller_id, method, status,
                        paystack_ref, payment_method_id, promo_code, discount_amount, original_amount,
                        credit_cents=0, provider_ref, bank=None, variant_option_id="",
-                       variant_label_value="", quantity=1):
+                       variant_label_value="", quantity=1, processing_fee_cents=0, surcharge_cents=0,
+                        fx_spread_cents=0, fee_rate=0.0, release_available_at=None, risk_hold_reason="",
+                        payment_country="", is_international=0, settlement_currency="",
+                        payment_provider="paystack", requires_three_ds=0, three_ds_status="",
+                        kyc_gate_required=0, kyc_gate_passed=0, fraud_flags_json="[]"):
     image = db.get(
         "SELECT url FROM item_images WHERE item_id = ? ORDER BY sort_order LIMIT 1", (item["id"],)
     )
@@ -199,8 +464,11 @@ def insert_transaction(*, txn_id, item, amount, currency, buyer_id, seller_id, m
             seller_id, payment_method_id, paystack_reference, method, provider_ref, status,
             promo_code, discount_amount, original_amount, credit_cents,
             bank_account_number, bank_account_name, bank_name, bank_expires_at,
-            variant_option_id, variant_label, quantity)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            variant_option_id, variant_label, quantity,
+            processing_fee_cents, surcharge_cents, fx_spread_cents, fee_rate,
+            release_available_at, risk_hold_reason, payment_country, is_international, settlement_currency,
+            payment_provider, requires_three_ds, three_ds_status, kyc_gate_required, kyc_gate_passed, fraud_flags_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             txn_id, item["id"], item["title"], image, amount, currency, buyer_id, seller_id,
@@ -211,6 +479,10 @@ def insert_transaction(*, txn_id, item, amount, currency, buyer_id, seller_id, m
             bank.get("accountNumber") or None, bank.get("accountName") or None,
             bank.get("bankName") or None, bank.get("expiresAt") or None,
             variant_option_id or "", variant_label_value or "", max(1, int(quantity or 1)),
+            int(processing_fee_cents or 0), int(surcharge_cents or 0), int(fx_spread_cents or 0), float(fee_rate or 0),
+            release_available_at, risk_hold_reason or "", payment_country or "", 1 if is_international else 0, settlement_currency or currency,
+            payment_provider or "paystack", 1 if requires_three_ds else 0, three_ds_status or "",
+            1 if kyc_gate_required else 0, 1 if kyc_gate_passed else 0, fraud_flags_json or "[]",
         ),
     )
     if status == "pending":
@@ -387,7 +659,8 @@ def cart_subtotal(items):
 
 
 def insert_cart_line(line, index, txn_ids, method, status, paystack_ref, payment_method_id,
-                     promo_code_used, currency, buyer_id):
+                     promo_code_used, currency, buyer_id, fee_rate=0.0, risk=None):
+    risk = risk or {}
     insert_transaction(
         txn_id=txn_ids[index],
         item=line["item"],
@@ -401,20 +674,32 @@ def insert_cart_line(line, index, txn_ids, method, status, paystack_ref, payment
         payment_method_id=payment_method_id,
         promo_code=promo_code_used,
         discount_amount=line["line_discount_cents"] / 100,
-        original_amount=line["base_amount"],
+        original_amount=line["line_subtotal_cents"] / 100,
         credit_cents=line["line_credit_cents"],
         provider_ref=None,
         variant_option_id=line.get("variant_option_id") or "",
         variant_label_value=line.get("variant_label") or "",
         quantity=line.get("quantity") or 1,
+        fee_rate=fee_rate,
+        release_available_at=risk.get("release_available_at"),
+        risk_hold_reason=risk.get("risk_hold_reason", risk.get("hold_reason", "")),
+        payment_country=risk.get("payment_country", ""),
+        is_international=1 if risk.get("is_international") else 0,
+        settlement_currency=currency,
+        payment_provider=risk.get("payment_provider", "paystack"),
+        requires_three_ds=risk.get("requires_three_ds", 0),
+        three_ds_status=risk.get("three_ds_status", ""),
+        kyc_gate_required=risk.get("kyc_gate_required", 0),
+        kyc_gate_passed=risk.get("kyc_gate_passed", 0),
+        fraud_flags_json=risk.get("fraud_flags_json") or json.dumps(risk.get("fraud_flags", [])),
     )
-
 
 def attach_checkout_order(*, buyer_id, lines, txn_ids, method, status,
                           currency, total_cents, payment_reference,
                           shipping_address_id=None, shipping_cents=0, tax_cents=0,
                           fulfillment_method="shipping", shipping_breakdown=None,
-                          tax_breakdown=None, tax_label="", tax_rate=0):
+                          tax_breakdown=None, tax_label="", tax_rate=0,
+                          processing_fee_cents=0, surcharge_cents=0, fx_spread_cents=0):
     order_id = orders_service.create_order(
         buyer_id=buyer_id,
         currency=currency,
@@ -430,6 +715,9 @@ def attach_checkout_order(*, buyer_id, lines, txn_ids, method, status,
         tax_label=tax_label,
         tax_rate=tax_rate,
         shipping_address_id=shipping_address_id,
+        processing_fee_cents=processing_fee_cents,
+        surcharge_cents=surcharge_cents,
+        fx_spread_cents=fx_spread_cents,
     )
     for txn_id in txn_ids:
         db.run("UPDATE transactions SET order_id = ? WHERE id = ?", (order_id, txn_id))
@@ -482,10 +770,7 @@ def build_checkout(body, user_id):
     method = normalize_payment_method(raw_method)
     wants_credit = raw_method in ("credit", "gift_card") or bool(gift_card_code) or use_credit is True
     uses_promo = bool(promo_code) and str(promo_code).strip() != ""
-    settlement_currency = (
-        item_currency if (not wants_credit and not uses_promo and is_paystack_currency(item_currency))
-        else DEFAULT_CURRENCY
-    )
+    settlement_currency = _settlement_currency(item_currency, wants_credit, uses_promo)
 
     variant = get_variant_option(item["id"], body.get("variantOptionId"))
     quantity = max(1, int(body.get("quantity") or 1))
@@ -523,22 +808,54 @@ def build_checkout(body, user_id):
     }
     shipping_cents, shipping_breakdown = commerce.calculate_shipping([line], fulfillment_method)
     tax_cents, tax_breakdown, tax_config = commerce.calculate_tax(merchandise_cents)
-    total_cents = merchandise_cents + shipping_cents + tax_cents
+    pre_fee_total_cents = merchandise_cents + shipping_cents + tax_cents
 
     credit_cents = 0
     gift_card = None
     if wants_credit:
-        calc = calculate_credit(user_id, gift_card_code, total_cents)
+        calc = calculate_credit(user_id, gift_card_code, pre_fee_total_cents)
         credit_cents = calc["credit_cents"]
         gift_card = calc["gift_card"]
 
-    if raw_method in ("credit", "gift_card") and credit_cents < total_cents:
+    if raw_method in ("credit", "gift_card") and credit_cents < pre_fee_total_cents:
         raise HTTPException(
             status_code=402,
-            detail={"error": "Insufficient store credit", "creditCents": credit_cents, "amountCents": total_cents},
+            detail={"error": "Insufficient store credit", "creditCents": credit_cents, "amountCents": pre_fee_total_cents},
         )
 
+    charge_cents_before_fees = pre_fee_total_cents - credit_cents
+    fx_spread_cents = compute_fx_spread_cents(
+        amount_cents=merchandise_cents,
+        item_currency=item_currency,
+        settlement_currency=settlement_currency,
+        enabled=charge_cents_before_fees > 0,
+    )
+    fees = compute_processing_fees(
+        merchandise_cents=merchandise_cents, shipping_cents=shipping_cents, tax_cents=tax_cents,
+        charge_cents=charge_cents_before_fees + fx_spread_cents, method=method, currency=settlement_currency,
+        item_currency=item_currency,
+    )
+    processing_fee_cents = fees["processingFeeCents"]
+    surcharge_cents = fees["surchargeCents"]
+    # Recompute surcharge/processing on final charge base including fx spread.
+    total_cents = pre_fee_total_cents + fx_spread_cents + processing_fee_cents + surcharge_cents
     charge_cents = total_cents - credit_cents
+    if charge_cents < 0:
+        charge_cents = 0
+    is_international = _is_international_card(method, settlement_currency, item_currency) or (item_currency != settlement_currency)
+    hold_hours, hold_reason = risk_hold_for_items(
+        [item], method=method, currency=settlement_currency, is_international=is_international, buyer_id=user_id
+    )
+    kyc_gate_required_flag = kyc_gate_required(
+        [item], method=method, currency=settlement_currency, amount_cents=total_cents, item_currency=item_currency
+    )
+    check_kyc_gate(
+        user_id, [item], method=method, currency=settlement_currency,
+        amount_cents=total_cents, item_currency=item_currency,
+    )
+    requires_three_ds = three_ds_required(
+        method=method, currency=settlement_currency, item_currency=item_currency, amount_cents=total_cents
+    )
     return {
         "item": item, "amount": amount, "amount_cents": total_cents,
         "merchandise_cents": merchandise_cents, "shipping_cents": shipping_cents,
@@ -554,6 +871,29 @@ def build_checkout(body, user_id):
         "tax_breakdown": tax_breakdown,
         "tax_label": tax_config["label"],
         "tax_rate": tax_config["percent"],
+        "processing_fee_cents": processing_fee_cents,
+        "surcharge_cents": surcharge_cents,
+        "fx_spread_cents": fx_spread_cents,
+        "fee_absorbed_by_platform": fees["feeAbsorbedByPlatform"],
+        "fee_note": fees["feeNote"],
+        "is_international": is_international,
+        "hold_hours": hold_hours,
+        "hold_reason": hold_reason,
+        "kyc_gate_required": kyc_gate_required_flag,
+        "requires_three_ds": requires_three_ds,
+        "fee_breakdown": fee_breakdown({
+            "merchandise_cents": merchandise_cents,
+            "shipping_cents": shipping_cents,
+            "tax_cents": tax_cents,
+            "promo_discount": promo_discount,
+            "credit_cents": credit_cents,
+            "fx_spread_cents": fx_spread_cents,
+            "processing_fee_cents": processing_fee_cents,
+            "surcharge_cents": surcharge_cents,
+            "amount_cents": total_cents,
+            "charge_cents": charge_cents,
+            "currency": settlement_currency,
+        }),
     }
 
 
@@ -708,6 +1048,109 @@ def remove_payment_method(method_id: str, user: dict = Depends(require_user)):
     return {"success": True}
 
 
+# ---- Micro-transactions ---------------------------------------------------------
+
+
+def usd_cents_to_currency_cents(usd_cents, currency):
+    return max(1, round(convert((usd_cents or 0) / 100, "USD", currency or DEFAULT_CURRENCY) * 100))
+
+
+def spend_wallet_cents(user_id, amount_cents):
+    wallet = get_wallet(user_id)
+    amount = max(0, int(amount_cents or 0))
+    use_credit = min(amount, int(wallet["credit_cents"] or 0))
+    use_available = amount - use_credit
+    if use_available > int(wallet["available_cents"] or 0):
+        raise HTTPException(
+            status_code=402,
+            detail={"error": "Insufficient wallet balance", "requiredCents": amount, "balanceCents": int(wallet["credit_cents"] or 0) + int(wallet["available_cents"] or 0)},
+        )
+    db.run(
+        "UPDATE wallets SET credit_cents = credit_cents - ?, available_cents = available_cents - ?, updated_at = datetime('now') WHERE user_id = ?",
+        (use_credit, use_available, user_id),
+    )
+
+
+def log_micro_transaction(user_id, kind, amount_cents, currency, item_id=None, reference=None, metadata=None):
+    db.run(
+        "INSERT INTO micro_transactions (id, user_id, type, item_id, amount_cents, currency, status, reference, metadata_json) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?)",
+        (
+            str(uuid.uuid4()), user_id, kind, item_id, int(amount_cents or 0),
+            currency or DEFAULT_CURRENCY, reference or str(uuid.uuid4()),
+            json.dumps(metadata or {}),
+        ),
+    )
+
+
+@router.get("/micro/options")
+def micro_options(user: dict = Depends(require_user)):
+    currency = DEFAULT_CURRENCY
+    boost_usd_cents = platform_setting_int(
+        "micro_boost_price_cents_usd",
+        getattr(config, "BOOST_PRICE_CENTS_USD", 200),
+    )
+    badge_usd_cents = platform_setting_int(
+        "trusted_badge_price_cents_usd",
+        getattr(config, "KYC_BADGE_FEE_CENTS_USD", 500),
+    )
+    return {
+        "currency": currency,
+        "boostPriceUsdCents": boost_usd_cents,
+        "boostPriceCents": usd_cents_to_currency_cents(boost_usd_cents, currency),
+        "boostHours": platform_setting_int("micro_boost_hours", getattr(config, "BOOST_DURATION_HOURS", 24)),
+        "trustedBadgePriceUsdCents": badge_usd_cents,
+        "trustedBadgePriceCents": usd_cents_to_currency_cents(badge_usd_cents, currency),
+    }
+
+
+@router.post("/micro/boost")
+def purchase_boost(user: dict = Depends(require_user), body: dict = Body(...)):
+    item_id = body.get("itemId")
+    item = db.get("SELECT * FROM items WHERE id = ?", (item_id,)) if item_id else None
+    if not item:
+        raise HTTPException(status_code=404, detail={"error": "Item not found"})
+    if item["seller_id"] != user["id"]:
+        raise HTTPException(status_code=403, detail={"error": "Only the seller can boost this item"})
+    options = micro_options(user)
+    amount_cents = options["boostPriceCents"]
+    hours = options["boostHours"]
+    spend_wallet_cents(user["id"], amount_cents)
+    from datetime import timedelta
+    existing = db.get("SELECT boost_expires_at FROM items WHERE id = ?", (item_id,))
+    current = parse_iso(existing.get("boost_expires_at")) if existing and existing.get("boost_expires_at") else None
+    start = current if current and current > utc_now() else utc_now()
+    expires_at = (start + timedelta(hours=hours)).isoformat()
+    db.run("UPDATE items SET boosted = 1, boost_expires_at = ?, updated_at = datetime('now') WHERE id = ?", (expires_at, item_id))
+    reference = f"boost_{uuid.uuid4()}"
+    log_micro_transaction(
+        user["id"], "boost", amount_cents, options["currency"], item_id=item_id,
+        reference=reference, metadata={"hours": hours, "expiresAt": expires_at},
+    )
+    notify(user["id"], "boost", "Listing Boosted", f'Your listing "{item["title"]}" is boosted.')
+    return {"success": True, "boosted": True, "boostExpiresAt": expires_at, "chargeCents": amount_cents, "reference": reference}
+
+
+@router.post("/micro/trusted-badge")
+def purchase_trusted_badge(user: dict = Depends(require_user)):
+    user_row = db.get("SELECT identity_verified, trusted_badge FROM users WHERE id = ?", (user["id"],))
+    if not user_row or not user_row.get("identity_verified"):
+        raise HTTPException(status_code=403, detail={"error": "Identity verification is required before purchasing the trusted badge"})
+    if user_row.get("trusted_badge"):
+        return {"success": True, "alreadyOwned": True, "trustedBadge": True}
+    options = micro_options(user)
+    amount_cents = options["trustedBadgePriceCents"]
+    spend_wallet_cents(user["id"], amount_cents)
+    db.run("UPDATE users SET trusted_badge = 1, updated_at = datetime('now') WHERE id = ?", (user["id"],))
+    reference = f"trusted_{uuid.uuid4()}"
+    log_micro_transaction(
+        user["id"], "trusted_badge", amount_cents, options["currency"],
+        reference=reference, metadata={"trustedBadge": True},
+    )
+    notify(user["id"], "verification", "Trusted Badge Activated", "Your trusted badge is now visible on your profile.")
+    return {"success": True, "trustedBadge": True, "chargeCents": amount_cents, "reference": reference}
+
+
 # ---- Wallet / options ----------------------------------------------------------
 
 
@@ -721,11 +1164,30 @@ def payment_options(user: dict = Depends(require_user)):
     wallet = get_wallet(user["id"])
     configured = is_paystack_configured()
     bank_enabled = configured and config.PAYSTACK_BANK_TRANSFER_ENABLED
+    settlement_currencies = ["NGN"] + (["USD"] if usd_settlement_enabled() else [])
+    free_plan = get_plan("free")
+    premium_plan = get_plan("premium")
     return {
         "feePercent": platform_fee_percent(),
         "publicKey": PAYSTACK_PUBLIC_KEY,
         "live": configured,
         "currency": DEFAULT_CURRENCY,
+        "settlementCurrencies": settlement_currencies,
+        "feePolicy": {
+            "localNgnAbsorbed": True,
+            "internationalCardSurchargePercent": platform_setting_float(
+                "international_card_surcharge_percent",
+                getattr(config, "PAYSTACK_INTERNATIONAL_CARD_SURCHARGE_PERCENT", 3.9),
+            ),
+            "fxSpreadPercent": platform_setting_float("fx_spread_percent", getattr(config, "FX_SPREAD_PERCENT", 2.0)),
+            "giftCardCommission": {
+                "basic": round(free_plan["fee"] * 100, 2),
+                "premium": round(premium_plan.get("giftCardFee", premium_plan["fee"]) * 100, 2),
+            },
+            "threeDsEnabled": platform_setting_bool("three_ds_enabled", getattr(config, "PAYSTACK_3DS_ENABLED", True)),
+            "kycGateEnabled": kyc_gate_enabled(),
+            "note": "Local NGN card/bank fees absorbed by TradeHub. International card surcharge and cross-border FX spread are passed to buyer at checkout.",
+        },
         "methods": [
             {
                 "id": "card",
@@ -798,6 +1260,24 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
         method = normalize_payment_method(body.get("method"))
         txn_id = str(uuid.uuid4())
 
+        risk = {
+            "release_available_at": None,
+            "risk_hold_reason": b.get("hold_reason", ""),
+            "payment_country": "",
+            "is_international": b.get("is_international"),
+            "payment_provider": "paystack",
+            "requires_three_ds": 1 if b.get("requires_three_ds") else 0,
+            "three_ds_status": "required" if b.get("requires_three_ds") else "",
+            "kyc_gate_required": 1 if b.get("kyc_gate_required") else 0,
+            "kyc_gate_passed": 1 if b.get("kyc_gate_required") else 0,
+            "fraud_flags_json": json.dumps([b["hold_reason"]] if b.get("hold_reason") else []),
+        }
+        if b.get("hold_hours"):
+            from datetime import timedelta
+            risk["release_available_at"] = (utc_now() + timedelta(hours=int(b["hold_hours"]))).isoformat()
+        common_fee = dict(processing_fee_cents=b.get("processing_fee_cents",0), surcharge_cents=b.get("surcharge_cents",0), fx_spread_cents=b.get("fx_spread_cents",0), fee_rate=get_fee_rate_for_seller(b["item"]["seller_id"], b["item"]))
+        order_fee = dict(processing_fee_cents=b.get("processing_fee_cents",0), surcharge_cents=b.get("surcharge_cents",0), fx_spread_cents=b.get("fx_spread_cents",0))
+
         if b["charge_cents"] == 0:
             apply_credit(user["id"], b["gift_card"], b["credit_cents"])
             insert_transaction(
@@ -807,7 +1287,7 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 discount_amount=b["promo_discount"], original_amount=b["base_amount"],
                 credit_cents=b["credit_cents"], provider_ref=None,
                 variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-                quantity=b["quantity"],
+                quantity=b["quantity"], **common_fee, **risk,
             )
             order_id = attach_checkout_order(
                 buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
@@ -817,12 +1297,15 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
                 fulfillment_method=b["fulfillment_method"],
                 shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-                tax_label=b["tax_label"], tax_rate=b["tax_rate"],
+                tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
             )
             return {
                 "transactionId": txn_id, "orderId": order_id, "status": "pending", "method": "credit", "paid": True,
                 "amountCents": b["amount_cents"], "creditCents": b["credit_cents"],
-                "promo": b["promo_info"], "currency": b["currency"],
+                "processingFeeCents": b.get("processing_fee_cents",0), "surchargeCents": b.get("surcharge_cents",0), "fxSpreadCents": b.get("fx_spread_cents",0),
+                "promo": b["promo_info"], "currency": b["currency"], "feeNote": b.get("fee_note"),
+                "feeBreakdown": b.get("fee_breakdown"), "requires3DS": bool(b.get("requires_three_ds")),
+                "kycGateRequired": bool(b.get("kyc_gate_required")),
             }
 
         if body.get("paymentMethodId"):
@@ -846,6 +1329,8 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                     metadata={
                         "itemId": b["item"]["id"], "buyerId": user["id"],
                         "sellerId": b["item"]["seller_id"], "tradehub_transaction": txn_id,
+                        "threeDS": "required" if b.get("requires_three_ds") else "optional",
+                        "kycGate": "passed" if b.get("kyc_gate_required") else "not_required",
                     },
                 )
             except PaystackError as err:
@@ -859,7 +1344,7 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 discount_amount=b["promo_discount"], original_amount=b["base_amount"],
                 credit_cents=b["credit_cents"], provider_ref=None,
                 variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-                quantity=b["quantity"],
+                quantity=b["quantity"], **common_fee, **risk,
             )
             order_id = attach_checkout_order(
                 buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
@@ -869,14 +1354,65 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
                 fulfillment_method=b["fulfillment_method"],
                 shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-                tax_label=b["tax_label"], tax_rate=b["tax_rate"],
+                tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
             )
             notify(user["id"], "payment", "Payment Received",
                    f"Payment of {b['amount']} {b['currency']} for \"{b['item']['title']}\" was received and is held in escrow.")
             return {
                 "paid": True, "transactionId": txn_id, "orderId": order_id, "status": "pending", "method": "saved_card",
                 "amountCents": b["amount_cents"], "chargeCents": b["charge_cents"],
-                "creditCents": b["credit_cents"], "promo": b["promo_info"], "currency": b["currency"],
+                "creditCents": b["credit_cents"], "processingFeeCents": b.get("processing_fee_cents",0), "surchargeCents": b.get("surcharge_cents",0), "fxSpreadCents": b.get("fx_spread_cents",0),
+                "promo": b["promo_info"], "currency": b["currency"], "feeNote": b.get("fee_note"),
+                "feeBreakdown": b.get("fee_breakdown"), "requires3DS": bool(b.get("requires_three_ds")),
+                "kycGateRequired": bool(b.get("kyc_gate_required")),
+            }
+
+        external_provider = external_payment_provider(method)
+        if external_provider:
+            initialized = initialize_external_checkout(
+                external_provider,
+                amount_cents=b["charge_cents"],
+                currency=b["currency"],
+                email=user["email"],
+                reference=txn_id,
+                meta={
+                    "itemId": b["item"]["id"],
+                    "buyerId": user["id"],
+                    "sellerId": b["item"]["seller_id"],
+                    "tradehub_transaction": txn_id,
+                },
+            )
+            apply_credit(user["id"], b["gift_card"], b["credit_cents"])
+            external_risk = {**risk, "payment_provider": external_provider.name}
+            insert_transaction(
+                txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
+                buyer_id=user["id"], seller_id=b["item"]["seller_id"], method=method, status="awaiting_payment",
+                paystack_ref=txn_id, payment_method_id=None, promo_code=b["promo_code_used"],
+                discount_amount=b["promo_discount"], original_amount=b["base_amount"],
+                credit_cents=b["credit_cents"], provider_ref=txn_id,
+                variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
+                quantity=b["quantity"], **common_fee, **external_risk,
+            )
+            order_id = attach_checkout_order(
+                buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
+                method=method, status="awaiting_payment", currency=b["currency"],
+                total_cents=b["amount_cents"], payment_reference=txn_id,
+                shipping_address_id=body.get("shippingAddressId"),
+                shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
+                fulfillment_method=b["fulfillment_method"],
+                shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
+                tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
+            )
+            return {
+                "transactionId": txn_id, "orderId": order_id, "reference": txn_id,
+                "authorizationUrl": initialized.get("authorization_url"),
+                "provider": external_provider.name, "status": "awaiting_payment", "method": method,
+                "amountCents": b["amount_cents"], "chargeCents": b["charge_cents"],
+                "creditCents": b["credit_cents"], "processingFeeCents": b.get("processing_fee_cents", 0),
+                "surchargeCents": b.get("surcharge_cents", 0), "fxSpreadCents": b.get("fx_spread_cents", 0),
+                "promo": b["promo_info"], "currency": b["currency"], "feeNote": b.get("fee_note"),
+                "feeBreakdown": b.get("fee_breakdown"), "requires3DS": bool(b.get("requires_three_ds")),
+                "kycGateRequired": bool(b.get("kyc_gate_required")),
             }
 
         if not is_paystack_configured():
@@ -893,7 +1429,7 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 discount_amount=b["promo_discount"], original_amount=b["base_amount"],
                 credit_cents=b["credit_cents"], provider_ref=None,
                 variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-                quantity=b["quantity"],
+                quantity=b["quantity"], **common_fee, **risk,
             )
             order_id = attach_checkout_order(
                 buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
@@ -903,12 +1439,15 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
                 fulfillment_method=b["fulfillment_method"],
                 shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-                tax_label=b["tax_label"], tax_rate=b["tax_rate"],
+                tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
             )
             return {
                 "demo": True, "transactionId": txn_id, "orderId": order_id, "status": "pending", "paid": True,
                 "amountCents": b["amount_cents"], "creditCents": b["credit_cents"],
-                "promo": b["promo_info"], "currency": b["currency"],
+                "processingFeeCents": b.get("processing_fee_cents",0), "surchargeCents": b.get("surcharge_cents",0), "fxSpreadCents": b.get("fx_spread_cents",0),
+                "promo": b["promo_info"], "currency": b["currency"], "feeNote": b.get("fee_note"),
+                "feeBreakdown": b.get("fee_breakdown"), "requires3DS": bool(b.get("requires_three_ds")),
+                "kycGateRequired": bool(b.get("kyc_gate_required")),
             }
 
         if method == "bank_transfer":
@@ -934,7 +1473,7 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 discount_amount=b["promo_discount"], original_amount=b["base_amount"],
                 credit_cents=b["credit_cents"], provider_ref=None,
                 variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-                quantity=b["quantity"],
+                quantity=b["quantity"], **common_fee, **risk,
             )
             attach_bank_details(txn_id, charge)
             order_id = attach_checkout_order(
@@ -945,15 +1484,18 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
                 fulfillment_method=b["fulfillment_method"],
                 shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-                tax_label=b["tax_label"], tax_rate=b["tax_rate"],
+                tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
             )
             txn = db.get("SELECT * FROM transactions WHERE id = ?", (txn_id,))
             return {
                 "transactionId": txn_id, "orderId": order_id, "reference": txn_id,
                 "status": "awaiting_payment", "method": method,
                 "amountCents": b["amount_cents"], "chargeCents": b["charge_cents"],
-                "creditCents": b["credit_cents"], "currency": b["currency"],
+                "creditCents": b["credit_cents"], "processingFeeCents": b.get("processing_fee_cents",0), "surchargeCents": b.get("surcharge_cents",0), "fxSpreadCents": b.get("fx_spread_cents",0),
+                "currency": b["currency"], "feeNote": b.get("fee_note"),
                 "promo": b["promo_info"], "bankTransfer": public_bank_transfer(txn),
+                "feeBreakdown": b.get("fee_breakdown"), "requires3DS": bool(b.get("requires_three_ds")),
+                "kycGateRequired": bool(b.get("kyc_gate_required")),
             }
 
         channels = channels_for_method(method)
@@ -967,6 +1509,8 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
                 metadata={
                     "itemId": b["item"]["id"], "buyerId": user["id"],
                     "sellerId": b["item"]["seller_id"], "tradehub_transaction": txn_id,
+                    "threeDS": "required" if b.get("requires_three_ds") else "optional",
+                    "kycGate": "passed" if b.get("kyc_gate_required") else "not_required",
                 },
                 callback_url=_paystack_callback_url(),
             )
@@ -980,7 +1524,7 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
             discount_amount=b["promo_discount"], original_amount=b["base_amount"],
             credit_cents=b["credit_cents"], provider_ref=None,
             variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-            quantity=b["quantity"],
+            quantity=b["quantity"], **common_fee, **risk,
         )
         order_id = attach_checkout_order(
             buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
@@ -990,14 +1534,17 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
             shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
             fulfillment_method=b["fulfillment_method"],
             shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-            tax_label=b["tax_label"], tax_rate=b["tax_rate"],
+            tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
         )
         return {
             "transactionId": txn_id, "orderId": order_id, "reference": txn_id,
             "accessCode": initialized.get("access_code"), "authorizationUrl": initialized.get("authorization_url"),
             "publicKey": PAYSTACK_PUBLIC_KEY, "status": "awaiting_payment", "method": method, "channels": channels,
             "amountCents": b["amount_cents"], "chargeCents": b["charge_cents"],
-            "creditCents": b["credit_cents"], "currency": b["currency"], "promo": b["promo_info"],
+            "creditCents": b["credit_cents"], "processingFeeCents": b.get("processing_fee_cents",0), "surchargeCents": b.get("surcharge_cents",0), "fxSpreadCents": b.get("fx_spread_cents",0),
+            "currency": b["currency"], "promo": b["promo_info"], "feeNote": b.get("fee_note"),
+            "feeBreakdown": b.get("fee_breakdown"), "requires3DS": bool(b.get("requires_three_ds")),
+            "kycGateRequired": bool(b.get("kyc_gate_required")),
         }
     except PaystackError as err:
         raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
@@ -1010,6 +1557,124 @@ def create_intent(user: dict = Depends(require_user), body: dict = Body(...)):
 def get_cart_route(user: dict = Depends(require_user)):
     items = get_cart(user["id"])
     return {"items": items, "count": len(items), "subtotalCents": cart_subtotal(items)}
+
+
+@router.post("/cart/quote")
+def cart_quote(user: dict = Depends(require_user), body: dict = Body(...)):
+    raw_method = body.get("method", "card")
+    method = normalize_payment_method(raw_method)
+    gift_card_code = body.get("giftCardCode")
+    promo_code = body.get("promoCode")
+    cart_items = get_cart(user["id"])
+    if not cart_items:
+        return {"quote": {"subtotalCents": 0, "totalCents": 0, "chargeCents": 0, "currency": DEFAULT_CURRENCY, "lines": []}}
+    fulfillment_method, fulfillment_error = commerce.validate_fulfillment(cart_items, body.get("fulfillmentMethod"))
+    if fulfillment_error:
+        raise HTTPException(status_code=400, detail={"error": fulfillment_error})
+    raw_lines = []
+    for line in cart_items:
+        item = db.get("SELECT * FROM items WHERE id = ?", (line["item_id"],))
+        if not item:
+            continue
+        option = get_variant_option(item["id"], line.get("variant_option_id"))
+        raw_lines.append({
+            "item": item,
+            "quantity": line["quantity"],
+            "variant_option_id": option["id"] if option else "",
+            "variant_label": variant_label(option),
+            "item_currency": item["currency"] if is_valid_currency(item.get("currency")) else DEFAULT_CURRENCY,
+            "base_amount_item": unit_price_cents(item, option) / 100 * line["quantity"],
+        })
+    if not raw_lines:
+        return {"quote": {"subtotalCents": 0, "totalCents": 0, "chargeCents": 0, "currency": DEFAULT_CURRENCY, "lines": []}}
+    wants_credit = method in ("credit", "gift_card") or bool(gift_card_code)
+    uses_promo = bool(promo_code) and str(promo_code).strip() != ""
+    line_currencies = sorted({l["item_currency"] for l in raw_lines})
+    settlement_candidate = line_currencies[0] if len(line_currencies) == 1 else DEFAULT_CURRENCY
+    currency = _settlement_currency(settlement_candidate, wants_credit, uses_promo)
+    lines = [{"item": l["item"], "quantity": l["quantity"], "variant_option_id": l["variant_option_id"], "variant_label": l["variant_label"], "base_amount": convert(l["base_amount_item"], l["item_currency"], currency)} for l in raw_lines]
+    subtotal_cents = round(sum(l["base_amount"] for l in lines) * 100)
+    promo_discount = 0.0
+    if promo_code:
+        try:
+            applied = validate_and_apply_promo(promo_code, subtotal_cents / 100)
+            promo_discount = applied["discount"]
+        except Exception:
+            promo_discount = 0.0
+    allocated = []
+    for l in lines:
+        line_subtotal_cents = round(l["base_amount"] * 100)
+        line_discount_cents = round((line_subtotal_cents / subtotal_cents) * round(promo_discount * 100)) if promo_discount > 0 and subtotal_cents > 0 else 0
+        allocated.append({**l, "line_subtotal_cents": line_subtotal_cents, "line_discount_cents": line_discount_cents, "line_net_cents": line_subtotal_cents - line_discount_cents})
+    merchandise_cents = sum(l["line_net_cents"] for l in allocated)
+    if promo_discount > 0:
+        drift = round((subtotal_cents / 100 - promo_discount) * 100) - merchandise_cents
+        if drift != 0 and allocated:
+            allocated[-1]["line_net_cents"] += drift
+            allocated[-1]["line_discount_cents"] -= drift
+            merchandise_cents += drift
+    shipping_cents, shipping_breakdown = commerce.calculate_shipping(allocated, fulfillment_method)
+    tax_cents, tax_breakdown, tax_config = commerce.calculate_tax(merchandise_cents)
+    pre_fee_total_cents = merchandise_cents + shipping_cents + tax_cents
+    credit_cents = 0
+    if wants_credit and gift_card_code:
+        try:
+            credit_cents = calculate_credit(user["id"], gift_card_code, pre_fee_total_cents)["credit_cents"]
+        except Exception:
+            credit_cents = 0
+    elif wants_credit:
+        credit_cents = min(get_wallet(user["id"])["credit_cents"], pre_fee_total_cents)
+    charge_cents_before_fees = pre_fee_total_cents - credit_cents
+    item_currency = line_currencies[0] if len(line_currencies) == 1 else currency
+    fx_spread_cents = compute_fx_spread_cents(amount_cents=merchandise_cents, item_currency=item_currency, settlement_currency=currency, enabled=charge_cents_before_fees > 0)
+    fees = compute_processing_fees(merchandise_cents=merchandise_cents, shipping_cents=shipping_cents, tax_cents=tax_cents, charge_cents=charge_cents_before_fees + fx_spread_cents, method=method, currency=currency, item_currency=item_currency)
+    total_cents = pre_fee_total_cents + fx_spread_cents + fees["processingFeeCents"] + fees["surchargeCents"]
+    charge_cents = max(0, total_cents - credit_cents)
+    is_international = _is_international_card(method, currency, item_currency) or (item_currency != currency)
+    hold_hours, hold_reason = risk_hold_for_items(
+        [l["item"] for l in allocated], method=method, currency=currency,
+        is_international=is_international, buyer_id=user["id"],
+    )
+    quote_fee_breakdown = fee_breakdown({
+        "merchandise_cents": merchandise_cents,
+        "shipping_cents": shipping_cents,
+        "tax_cents": tax_cents,
+        "promo_discount": promo_discount,
+        "credit_cents": credit_cents,
+        "fx_spread_cents": fx_spread_cents,
+        "processing_fee_cents": fees["processingFeeCents"],
+        "surcharge_cents": fees["surchargeCents"],
+        "amount_cents": total_cents,
+        "charge_cents": charge_cents,
+        "currency": currency,
+    })
+    return {"quote": {
+        "subtotalCents": subtotal_cents,
+        "merchandiseCents": merchandise_cents,
+        "shippingCents": shipping_cents,
+        "taxCents": tax_cents,
+        "discountCents": round(promo_discount * 100),
+        "creditCents": credit_cents,
+        "fxSpreadCents": fx_spread_cents,
+        "processingFeeCents": fees["processingFeeCents"],
+        "surchargeCents": fees["surchargeCents"],
+        "totalCents": total_cents,
+        "chargeCents": charge_cents,
+        "currency": currency,
+        "feeAbsorbedByPlatform": fees["feeAbsorbedByPlatform"],
+        "feeNote": fees["feeNote"],
+        "isInternational": is_international,
+        "holdHours": hold_hours,
+        "holdReason": hold_reason,
+        "kycGateRequired": kyc_gate_required(
+            [l["item"] for l in allocated], method=method, currency=currency,
+            amount_cents=total_cents, item_currency=item_currency,
+        ),
+        "requires3DS": three_ds_required(
+            method=method, currency=currency, item_currency=item_currency, amount_cents=total_cents
+        ),
+        "feeBreakdown": quote_fee_breakdown,
+    }}
 
 
 @router.post("/cart", status_code=201)
@@ -1115,8 +1780,8 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
         wants_credit = method in ("credit", "gift_card") or bool(gift_card_code)
         uses_promo = bool(promo_code) and str(promo_code).strip() != ""
         line_currencies = sorted({l["item_currency"] for l in raw_lines})
-        single_supported = len(line_currencies) == 1 and is_paystack_currency(line_currencies[0])
-        currency = line_currencies[0] if (not wants_credit and not uses_promo and single_supported) else DEFAULT_CURRENCY
+        settlement_candidate = line_currencies[0] if len(line_currencies) == 1 else DEFAULT_CURRENCY
+        currency = _settlement_currency(settlement_candidate, wants_credit, uses_promo)
 
         lines = [
             {"item": l["item"], "quantity": l["quantity"],
@@ -1159,12 +1824,19 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             allocated, fulfillment_method
         )
         tax_cents, tax_breakdown, tax_config = commerce.calculate_tax(merchandise_cents)
-        total_cents = merchandise_cents + shipping_cents + tax_cents
+        pre_fee_total_cents = merchandise_cents + shipping_cents + tax_cents
 
-        calc = calculate_credit(user["id"], gift_card_code, total_cents)
+        calc = calculate_credit(user["id"], gift_card_code, pre_fee_total_cents)
         credit_cents = calc["credit_cents"]
         gift_card = calc["gift_card"]
-        charge_cents = total_cents - credit_cents
+        charge_cents_before_fees = pre_fee_total_cents - credit_cents
+        item_currency = line_currencies[0] if len(line_currencies) == 1 else currency
+        fx_spread_cents = compute_fx_spread_cents(amount_cents=merchandise_cents, item_currency=item_currency, settlement_currency=currency, enabled=charge_cents_before_fees > 0)
+        fees = compute_processing_fees(merchandise_cents=merchandise_cents, shipping_cents=shipping_cents, tax_cents=tax_cents, charge_cents=charge_cents_before_fees + fx_spread_cents, method=method, currency=currency, item_currency=item_currency)
+        processing_fee_cents = fees["processingFeeCents"]
+        surcharge_cents = fees["surchargeCents"]
+        total_cents = pre_fee_total_cents + fx_spread_cents + processing_fee_cents + surcharge_cents
+        charge_cents = max(0, total_cents - credit_cents)
         remaining_credit = credit_cents
         for l in allocated:
             use = min(remaining_credit, l["line_net_cents"])
@@ -1183,6 +1855,49 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
                 detail={"error": "Insufficient store credit",
                         "creditCents": credit_cents, "amountCents": total_cents},
             )
+        is_international = _is_international_card(method, currency, item_currency) or (item_currency != currency)
+        hold_hours, hold_reason = risk_hold_for_items(
+            [l["item"] for l in allocated], method=method, currency=currency,
+            is_international=is_international, buyer_id=user["id"],
+        )
+        kyc_gate_required_flag = kyc_gate_required(
+            [l["item"] for l in allocated], method=method, currency=currency,
+            amount_cents=total_cents, item_currency=item_currency,
+        )
+        check_kyc_gate(
+            user["id"], [l["item"] for l in allocated], method=method,
+            currency=currency, amount_cents=total_cents, item_currency=item_currency,
+        )
+        requires_three_ds = three_ds_required(
+            method=method, currency=currency, item_currency=item_currency, amount_cents=total_cents
+        )
+        from datetime import timedelta
+        risk = {
+            "release_available_at": (utc_now() + timedelta(hours=hold_hours)).isoformat() if hold_hours else None,
+            "risk_hold_reason": hold_reason,
+            "payment_country": "",
+            "is_international": is_international,
+            "payment_provider": "paystack",
+            "requires_three_ds": 1 if requires_three_ds else 0,
+            "three_ds_status": "required" if requires_three_ds else "",
+            "kyc_gate_required": 1 if kyc_gate_required_flag else 0,
+            "kyc_gate_passed": 1 if kyc_gate_required_flag else 0,
+            "fraud_flags_json": json.dumps([hold_reason] if hold_reason else []),
+        }
+        order_fee = dict(processing_fee_cents=processing_fee_cents, surcharge_cents=surcharge_cents, fx_spread_cents=fx_spread_cents)
+        checkout_breakdown = fee_breakdown({
+            "merchandise_cents": merchandise_cents,
+            "shipping_cents": shipping_cents,
+            "tax_cents": tax_cents,
+            "promo_discount": promo_discount,
+            "credit_cents": credit_cents,
+            "fx_spread_cents": fx_spread_cents,
+            "processing_fee_cents": processing_fee_cents,
+            "surcharge_cents": surcharge_cents,
+            "amount_cents": total_cents,
+            "charge_cents": charge_cents,
+            "currency": currency,
+        })
 
         txn_ids = [str(uuid.uuid4()) for _ in allocated]
         paystack_ref = str(uuid.uuid4()) if charge_cents > 0 else None
@@ -1199,17 +1914,20 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
         if charge_cents == 0:
             apply_credit(user["id"], gift_card, credit_cents)
             for i, l in enumerate(allocated):
-                insert_cart_line(l, i, txn_ids, "credit", "pending", None, None, promo_code_used, currency, user["id"])
+                insert_cart_line(l, i, txn_ids, "credit", "pending", None, None, promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
             order_id = attach_checkout_order(
                 buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
                 method="credit", status="processing", currency=currency,
                 total_cents=total_cents, payment_reference=txn_ids[0],
-                shipping_address_id=shipping_address_id, **order_args,
+                shipping_address_id=shipping_address_id, **order_args, **order_fee,
             )
             db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             return {"paid": True, "status": "pending", "method": "credit", "transactionIds": txn_ids,
                     "orderId": order_id, "totalCents": total_cents, "creditCents": credit_cents,
-                    "count": len(allocated), "promo": promo_info, "currency": currency}
+                    "processingFeeCents": processing_fee_cents, "surchargeCents": surcharge_cents, "fxSpreadCents": fx_spread_cents,
+                    "count": len(allocated), "promo": promo_info, "currency": currency, "feeNote": fees["feeNote"],
+                    "feeBreakdown": checkout_breakdown, "requires3DS": bool(requires_three_ds),
+                    "kycGateRequired": bool(kyc_gate_required_flag)}
 
         if body.get("paymentMethodId"):
             saved_method = db.get(
@@ -1230,7 +1948,9 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
                     authorization_code=saved_method["paystack_authorization_code"],
                     reference=paystack_ref,
                     metadata={"itemIds": [l["item"]["id"] for l in allocated], "buyerId": user["id"],
-                              "tradehub_transaction": paystack_ref},
+                              "tradehub_transaction": paystack_ref,
+                              "threeDS": "required" if requires_three_ds else "optional",
+                              "kycGate": "passed" if kyc_gate_required_flag else "not_required"},
                 )
             except PaystackError as err:
                 raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
@@ -1238,12 +1958,12 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             apply_credit(user["id"], gift_card, credit_cents)
             for i, l in enumerate(allocated):
                 insert_cart_line(l, i, txn_ids, "saved_card", "pending", paystack_ref, saved_method["id"],
-                                 promo_code_used, currency, user["id"])
+                                 promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
             order_id = attach_checkout_order(
                 buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
                 method="saved_card", status="processing", currency=currency,
                 total_cents=total_cents, payment_reference=paystack_ref or txn_ids[0],
-                shipping_address_id=shipping_address_id, **order_args,
+                shipping_address_id=shipping_address_id, **order_args, **order_fee,
             )
             for l in allocated:
                 notify(user["id"], "payment", "Payment Received",
@@ -1251,8 +1971,52 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             return {"paid": True, "status": "pending", "method": "saved_card", "transactionIds": txn_ids,
                     "orderId": order_id, "totalCents": total_cents, "chargeCents": charge_cents,
-                    "creditCents": credit_cents, "count": len(allocated), "promo": promo_info,
-                    "currency": currency}
+                    "creditCents": credit_cents, "processingFeeCents": processing_fee_cents, "surchargeCents": surcharge_cents, "fxSpreadCents": fx_spread_cents,
+                    "count": len(allocated), "promo": promo_info,
+                    "currency": currency, "feeNote": fees["feeNote"],
+                    "feeBreakdown": checkout_breakdown, "requires3DS": bool(requires_three_ds),
+                    "kycGateRequired": bool(kyc_gate_required_flag)}
+
+        external_provider = external_payment_provider(method)
+        if external_provider:
+            initialized = initialize_external_checkout(
+                external_provider,
+                amount_cents=charge_cents,
+                currency=currency,
+                email=user["email"],
+                reference=paystack_ref,
+                meta={
+                    "itemIds": [l["item"]["id"] for l in allocated],
+                    "buyerId": user["id"],
+                    "tradehub_transaction": paystack_ref,
+                },
+            )
+            apply_credit(user["id"], gift_card, credit_cents)
+            external_risk = {**risk, "payment_provider": external_provider.name}
+            for i, l in enumerate(allocated):
+                insert_cart_line(
+                    l, i, txn_ids, method, "awaiting_payment", paystack_ref, None,
+                    promo_code_used, currency, user["id"],
+                    fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=external_risk,
+                )
+            order_id = attach_checkout_order(
+                buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
+                method=method, status="awaiting_payment", currency=currency,
+                total_cents=total_cents, payment_reference=paystack_ref,
+                shipping_address_id=shipping_address_id, **order_args, **order_fee,
+            )
+            db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
+            return {
+                "transactionIds": txn_ids, "orderId": order_id, "reference": paystack_ref,
+                "authorizationUrl": initialized.get("authorization_url"),
+                "provider": external_provider.name, "status": "awaiting_payment", "method": method,
+                "totalCents": total_cents, "chargeCents": charge_cents, "creditCents": credit_cents,
+                "processingFeeCents": processing_fee_cents, "surchargeCents": surcharge_cents,
+                "fxSpreadCents": fx_spread_cents, "count": len(allocated), "promo": promo_info,
+                "currency": currency, "feeNote": fees["feeNote"],
+                "feeBreakdown": checkout_breakdown, "requires3DS": bool(requires_three_ds),
+                "kycGateRequired": bool(kyc_gate_required_flag),
+            }
 
         if not is_paystack_configured():
             if not ALLOW_DEMO_PAYMENTS:
@@ -1263,17 +2027,20 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             apply_credit(user["id"], gift_card, credit_cents)
             for i, l in enumerate(allocated):
                 insert_cart_line(l, i, txn_ids, method, "pending", f"demo_{txn_ids[i]}", None,
-                                 promo_code_used, currency, user["id"])
+                                 promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
             order_id = attach_checkout_order(
                 buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
                 method=method, status="processing", currency=currency,
                 total_cents=total_cents, payment_reference=txn_ids[0],
-                shipping_address_id=shipping_address_id, **order_args,
+                shipping_address_id=shipping_address_id, **order_args, **order_fee,
             )
             db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             return {"demo": True, "paid": True, "status": "pending", "transactionIds": txn_ids,
                     "orderId": order_id, "totalCents": total_cents, "creditCents": credit_cents,
-                    "count": len(allocated), "promo": promo_info, "currency": currency}
+                    "processingFeeCents": processing_fee_cents, "surchargeCents": surcharge_cents, "fxSpreadCents": fx_spread_cents,
+                    "count": len(allocated), "promo": promo_info, "currency": currency, "feeNote": fees["feeNote"],
+                    "feeBreakdown": checkout_breakdown, "requires3DS": bool(requires_three_ds),
+                    "kycGateRequired": bool(kyc_gate_required_flag)}
 
         if method == "bank_transfer":
             try:
@@ -1283,7 +2050,9 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
                     email=user["email"],
                     reference=paystack_ref,
                     metadata={"itemIds": [l["item"]["id"] for l in allocated], "buyerId": user["id"],
-                              "tradehub_transaction": paystack_ref},
+                              "tradehub_transaction": paystack_ref,
+                              "threeDS": "required" if requires_three_ds else "optional",
+                              "kycGate": "passed" if kyc_gate_required_flag else "not_required"},
                     expires_at=_bank_transfer_expires(),
                 )
             except PaystackError as err:
@@ -1291,22 +2060,25 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             apply_credit(user["id"], gift_card, credit_cents)
             for i, l in enumerate(allocated):
                 insert_cart_line(l, i, txn_ids, method, "awaiting_payment", paystack_ref, None,
-                                 promo_code_used, currency, user["id"])
+                                 promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
             for each_id in txn_ids:
                 attach_bank_details(each_id, charge)
             order_id = attach_checkout_order(
                 buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
                 method=method, status="awaiting_payment", currency=currency,
                 total_cents=total_cents, payment_reference=paystack_ref,
-                shipping_address_id=shipping_address_id, **order_args,
+                shipping_address_id=shipping_address_id, **order_args, **order_fee,
             )
             db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
             txn = db.get("SELECT * FROM transactions WHERE id = ?", (txn_ids[0],))
             return {"transactionIds": txn_ids, "orderId": order_id, "reference": paystack_ref,
                     "status": "awaiting_payment", "method": method,
                     "totalCents": total_cents, "chargeCents": charge_cents,
-                    "creditCents": credit_cents, "count": len(allocated), "promo": promo_info,
-                    "currency": currency, "bankTransfer": public_bank_transfer(txn)}
+                    "creditCents": credit_cents, "processingFeeCents": processing_fee_cents, "surchargeCents": surcharge_cents, "fxSpreadCents": fx_spread_cents,
+                    "count": len(allocated), "promo": promo_info,
+                    "currency": currency, "bankTransfer": public_bank_transfer(txn), "feeNote": fees["feeNote"],
+                    "feeBreakdown": checkout_breakdown, "requires3DS": bool(requires_three_ds),
+                    "kycGateRequired": bool(kyc_gate_required_flag)}
 
         channels = channels_for_method(method)
         try:
@@ -1325,12 +2097,12 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
         apply_credit(user["id"], gift_card, credit_cents)
         for i, l in enumerate(allocated):
             insert_cart_line(l, i, txn_ids, method, "awaiting_payment", paystack_ref, None,
-                             promo_code_used, currency, user["id"])
+                             promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
         order_id = attach_checkout_order(
             buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
             method=method, status="awaiting_payment", currency=currency,
             total_cents=total_cents, payment_reference=paystack_ref,
-            shipping_address_id=shipping_address_id, **order_args,
+            shipping_address_id=shipping_address_id, **order_args, **order_fee,
         )
         db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
         return {
@@ -1338,7 +2110,10 @@ def cart_checkout(user: dict = Depends(require_user), body: dict = Body(...)):
             "accessCode": initialized.get("access_code"), "authorizationUrl": initialized.get("authorization_url"),
             "publicKey": PAYSTACK_PUBLIC_KEY, "status": "awaiting_payment", "method": method, "channels": channels,
             "totalCents": total_cents, "chargeCents": charge_cents, "creditCents": credit_cents,
-            "count": len(allocated), "promo": promo_info, "currency": currency,
+            "processingFeeCents": processing_fee_cents, "surchargeCents": surcharge_cents, "fxSpreadCents": fx_spread_cents,
+            "count": len(allocated), "promo": promo_info, "currency": currency, "feeNote": fees["feeNote"],
+            "feeBreakdown": checkout_breakdown, "requires3DS": bool(requires_three_ds),
+            "kycGateRequired": bool(kyc_gate_required_flag),
         }
     except PaystackError as err:
         raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
@@ -1393,15 +2168,23 @@ def verify_payment(reference: str, user: dict = Depends(require_user)):
             and str(txns[0].get("paystack_reference") or "").startswith("demo_")
         )
         if demo:
-            for txn in active:
-                db.run("UPDATE transactions SET status = 'pending' WHERE id = ?", (txn["id"],))
-                reserve_item(txn["item_id"])
+            won, lost = settle_awaiting_transactions(active)
+            for txn in won:
                 notify(txn["buyer_id"], "payment", "Payment Received",
                        f"Demo payment for \"{txn['item_title']}\" is held in escrow.")
-            orders_service.mark_order_paid(reference=reference)
+            for txn in lost:
+                refund_oversold(txn)
+            if won:
+                orders_service.mark_order_paid(reference=reference)
+            else:
+                return {
+                    "status": "refunded", "success": True, "demo": True, "refunded": True,
+                    "transactionId": active[0]["id"],
+                    "transactionIds": [t["id"] for t in active],
+                }
             return {
                 "status": "pending", "success": True, "demo": True,
-                "transactionId": active[0]["id"], "transactionIds": [t["id"] for t in active],
+                "transactionId": active[0]["id"], "transactionIds": [t["id"] for t in won],
             }
 
         try:
@@ -1509,6 +2292,10 @@ def finalize_completed(txn):
     if _has_open_dispute(txn["id"]) or _has_open_return(txn):
         logger.warning("Refusing to release escrow for %s: open dispute/return", txn["id"])
         return False
+    hold_until = parse_iso(txn.get("release_available_at")) if txn.get("release_available_at") else None
+    if hold_until and hold_until > utc_now():
+        logger.info("Escrow hold active for %s until %s (%s)", txn["id"], txn.get("release_available_at"), txn.get("risk_hold_reason"))
+        return False
     claimed = db.run(
         "UPDATE transactions SET status = 'completed', completed_at = datetime('now') "
         "WHERE id = ? AND status = 'pending'",
@@ -1520,9 +2307,11 @@ def finalize_completed(txn):
     log_payment_event(txn["id"], txn["buyer_id"], "escrow_released", "Payment released to seller", "info")
 
     amount_cents = round(convert(txn["amount"], txn.get("currency") or DEFAULT_CURRENCY, DEFAULT_CURRENCY) * 100)
-    fee_cents = round(amount_cents * get_fee_rate_for_seller(txn["seller_id"]))
+    item = db.get("SELECT category FROM items WHERE id = ?", (txn["item_id"],))
+    fee_rate = float(txn.get("fee_rate") or 0) or get_fee_rate_for_seller(txn["seller_id"], item)
+    fee_cents = round(amount_cents * fee_rate)
     net_cents = amount_cents - fee_cents
-    db.run("UPDATE transactions SET fee_amount = ?, net_amount = ? WHERE id = ?", (fee_cents / 100, net_cents / 100, txn["id"]))
+    db.run("UPDATE transactions SET fee_amount = ?, net_amount = ?, fee_rate = ? WHERE id = ?", (fee_cents / 100, net_cents / 100, fee_rate, txn["id"]))
 
     get_wallet(txn["seller_id"])
     db.run(
@@ -1620,8 +2409,10 @@ def refund_txn(txn, opts=None):
     if was_completed:
         w = db.get("SELECT * FROM wallets WHERE user_id = ?", (txn["seller_id"],))
         if w and (w["lifetime_cents"] > 0 or w["available_cents"] > 0):
-            amount_cents = round(convert(txn["amount"], currency, "NGN") * 100)
-            fee_cents = round(amount_cents * get_fee_rate_for_seller(txn["seller_id"]))
+            amount_cents = round(convert(txn["amount"], currency, DEFAULT_CURRENCY) * 100)
+            item = db.get("SELECT category FROM items WHERE id = ?", (txn["item_id"],))
+            fee_rate = float(txn.get("fee_rate") or 0) or get_fee_rate_for_seller(txn["seller_id"], item)
+            fee_cents = round(amount_cents * fee_rate)
             net_cents = amount_cents - fee_cents
             available = max(0, w["available_cents"] - net_cents)
             lifetime = max(0, w["lifetime_cents"] - net_cents)

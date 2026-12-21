@@ -93,6 +93,9 @@ def create_order(
     tax_breakdown=None,
     tax_label="",
     tax_rate=0,
+    processing_fee_cents=0,
+    surcharge_cents=0,
+    fx_spread_cents=0,
 ):
     """Create an order and its line items from settled or pending checkout lines."""
     if not lines:
@@ -113,6 +116,9 @@ def create_order(
         sum(int(line.get("line_net_cents", 0)) for line in lines)
         + int(shipping_cents or 0)
         + int(tax_cents or 0)
+        + int(processing_fee_cents or 0)
+        + int(surcharge_cents or 0)
+        + int(fx_spread_cents or 0)
     )
 
     order_id = str(uuid.uuid4())
@@ -123,9 +129,10 @@ def create_order(
           discount_cents, total_cents, status, shipping_address_id,
           billing_address_id, shipping_address_json, billing_address_json,
           payment_reference, payment_method, fulfillment_method,
-          shipping_breakdown_json, tax_breakdown_json, tax_label, tax_rate
+          shipping_breakdown_json, tax_breakdown_json, tax_label, tax_rate,
+          processing_fee_cents, surcharge_cents, fx_spread_cents
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             order_id, buyer_id, currency, subtotal_cents, int(shipping_cents or 0),
@@ -134,6 +141,7 @@ def create_order(
             payment_reference, payment_method or "", fulfillment_method or "shipping",
             json.dumps(shipping_breakdown or []), json.dumps(tax_breakdown or []),
             tax_label or "", float(tax_rate or 0),
+            int(processing_fee_cents or 0), int(surcharge_cents or 0), int(fx_spread_cents or 0),
         ),
     )
 

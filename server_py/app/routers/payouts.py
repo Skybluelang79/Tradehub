@@ -26,6 +26,18 @@ def _round_number(value):
         return None
 
 
+def _net_amount_cents(payout):
+    return int((payout or {}).get("net_amount_cents") or (payout or {}).get("amount_cents") or 0)
+
+
+def _instant_fee_percent():
+    try:
+        row = db.get("SELECT value FROM platform_settings WHERE key = 'instant_payout_fee_percent'")
+        return float(row["value"]) if row else float(getattr(config, "INSTANT_PAYOUT_FEE_PERCENT", 1.5))
+    except (TypeError, ValueError):
+        return float(getattr(config, "INSTANT_PAYOUT_FEE_PERCENT", 1.5))
+
+
 def _get_wallet(user_id):
     w = db.get("SELECT * FROM wallets WHERE user_id = ?", (user_id,))
     if not w:
@@ -67,14 +79,20 @@ def list_payouts(user: dict = Depends(require_user)):
 def request_payout(user: dict = Depends(require_user), body: dict = Body(...)):
     amount = _round_number(body.get("amountCents"))
     method = body.get("method")
-    details = body.get("details")
+    details = body.get("details") or {}
+    instant = bool(body.get("instant"))
 
     if not amount or amount < 100:
         raise HTTPException(status_code=400, detail={"error": "Amount must be at least $1.00"})
     if method not in PAYOUT_METHODS:
         raise HTTPException(status_code=400, detail={"error": "Invalid payout method"})
-    if not details or not isinstance(details, dict):
+    if not isinstance(details, dict):
         raise HTTPException(status_code=400, detail={"error": "Payout details required"})
+
+    fee_cents = int(round(amount * (_instant_fee_percent() / 100))) if instant else 0
+    net_amount = amount - fee_cents
+    if net_amount < 100:
+        raise HTTPException(status_code=400, detail={"error": "Amount too small after instant payout fee"})
 
     wallet = _get_wallet(user["id"])
     if wallet["available_cents"] < amount:
@@ -87,13 +105,35 @@ def request_payout(user: dict = Depends(require_user), body: dict = Body(...)):
     )
 
     payout_id = str(uuid.uuid4())
+    details_out = {**details, "instant": instant, "feeCents": fee_cents, "netAmountCents": net_amount}
     db.run(
-        "INSERT INTO payouts (id, user_id, amount_cents, method, method_details, status) "
-        "VALUES (?, ?, ?, ?, ?, 'pending')",
-        (payout_id, user["id"], amount, method, json.dumps(details)),
+        "INSERT INTO payouts (id, user_id, amount_cents, net_amount_cents, fee_cents, instant, method, method_details, status, currency) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+        (
+            payout_id, user["id"], amount, net_amount, fee_cents, 1 if instant else 0,
+            method, json.dumps(details_out), body.get("currency") or config.PAYSTACK_CURRENCY or "NGN",
+        ),
     )
     payout = db.get("SELECT * FROM payouts WHERE id = ?", (payout_id,))
-    return {"payout": payout}
+
+    if instant and is_paystack_configured() and method == "bank" and details.get("accountNumber") and (details.get("bankCode") or details.get("bankName")):
+        try:
+            recipient = paystack.create_transfer_recipient(
+                type_="nuban",
+                name=details.get("accountName") or user.get("name") or "TradeHub Seller",
+                account_number=details.get("accountNumber"),
+                bank_code=details.get("bankCode") or details.get("bankName"),
+            )
+            recipient_code = (recipient or {}).get("recipient_code")
+            if recipient_code:
+                transfer = paystack.initiate_transfer(amount_minor=net_amount, recipient_code=recipient_code, reference=payout_id, reason="TradeHub instant payout")
+                transfer_code = (transfer or {}).get("transfer_code") or (transfer or {}).get("id")
+                db.run("UPDATE payouts SET recipient_code=?, transfer_code=?, provider_ref=?, status='approved' WHERE id=?", (recipient_code, transfer_code, transfer_code, payout_id))
+                payout = db.get("SELECT * FROM payouts WHERE id = ?", (payout_id,))
+        except Exception as err:
+            logger.warning("Instant payout transfer init failed for %s: %s", payout_id, err)
+
+    return {"payout": payout, "instant": instant, "feeCents": fee_cents, "netAmountCents": net_amount}
 
 
 @router.get("/all")
@@ -123,7 +163,7 @@ def cancel_payout(payout_id: str, user: dict = Depends(require_user)):
     db.run(
         "UPDATE wallets SET available_cents = available_cents + ?, pending_cents = pending_cents - ?, "
         "updated_at = datetime('now') WHERE user_id = ?",
-        (payout["amount_cents"], payout["amount_cents"], payout["user_id"]),
+        (_net_amount_cents(payout), payout["amount_cents"], payout["user_id"]),
     )
     return {"success": True}
 
@@ -143,13 +183,13 @@ def update_payout_status(payout_id: str, user: dict = Depends(require_admin), bo
         db.run(
             "UPDATE wallets SET available_cents = available_cents + ?, pending_cents = pending_cents - ?, "
             "updated_at = datetime('now') WHERE user_id = ?",
-            (payout["amount_cents"], payout["amount_cents"], payout["user_id"]),
+            (_net_amount_cents(payout), payout["amount_cents"], payout["user_id"]),
         )
         notify(
             payout["user_id"],
             "payment",
             "Payout Rejected",
-            f"Your payout of \u20a6{payout['amount_cents'] / 100:.2f} was rejected.",
+            f"Your payout of \u20a6{_net_amount_cents(payout) / 100:.2f} was rejected.",
         )
     if status == "completed":
         db.run(
@@ -160,7 +200,7 @@ def update_payout_status(payout_id: str, user: dict = Depends(require_admin), bo
             payout["user_id"],
             "payment",
             "Payout Sent",
-            f"Your payout of \u20a6{payout['amount_cents'] / 100:.2f} has been sent.",
+            f"Your payout of \u20a6{_net_amount_cents(payout) / 100:.2f} has been sent.",
         )
 
     db.run(
@@ -201,7 +241,7 @@ def process_payout(payout_id: str, admin: dict = Depends(require_admin)):
         if not recipient_code:
             raise HTTPException(status_code=502, detail={"error": "Could not create transfer recipient"})
         transfer = paystack.initiate_transfer(
-            amount_minor=payout["amount_cents"],
+            amount_minor=_net_amount_cents(payout),
             recipient_code=recipient_code,
             reference=payout["id"],
             reason="TradeHub payout",

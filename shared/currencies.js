@@ -26,7 +26,8 @@ export const GLOBAL_CURRENCIES = [
 
 // Currencies Paystack can actually charge. Everything else is priced and
 // stored in its own currency but settled in NGN at checkout (see payments.js).
-export const PAYSTACK_CURRENCIES = ['NGN', 'GHS', 'KES', 'ZAR', 'UGX'];
+// USD requires a USD domiciliary settlement account on Paystack.
+export const PAYSTACK_CURRENCIES = ['NGN', 'GHS', 'KES', 'ZAR', 'UGX', 'USD'];
 
 // One entry per unique currency across all 54 African countries.
 // Shared currencies (XOF/XAF) cover several countries each.

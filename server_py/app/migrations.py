@@ -70,6 +70,24 @@ def ensure_unique_store_slug_index():
     )
 
 
+def ensure_unique_username_index():
+    dupes = db.all(
+        "SELECT LOWER(username) AS u FROM users WHERE username IS NOT NULL AND username != '' GROUP BY LOWER(username) HAVING COUNT(*) > 1"
+    )
+    if dupes:
+        logger.warning("Skipping unique username index: duplicate usernames exist (%s)", len(dupes))
+        return
+    try:
+        db.exec(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_unique
+            ON users(LOWER(username)) WHERE username IS NOT NULL AND username != ''
+            """
+        )
+    except Exception:
+        logger.warning("Could not create unique username index")
+
+
 def seed_platform_settings():
     defaults = {
         "site_name": "TradeHub",
@@ -83,6 +101,22 @@ def seed_platform_settings():
         "terms_url": "",
         "privacy_url": "",
         "about_text": "",
+        "gift_card_fee_percent": "3",
+        "gift_card_premium_fee_percent": "1.5",
+        "international_card_surcharge_percent": "3.9",
+        "fx_spread_percent": "2.0",
+        "usd_settlement_enabled": "0",
+        "three_ds_enabled": "1",
+        "three_ds_min_cents_usd": "10000",
+        "kyc_gate_enabled": "1",
+        "kyc_gate_min_cents_usd": "100000",
+        "first_time_international_hold_hours": "48",
+        "mobile_money_provider": "auto",
+        "kyc_provider": "auto",
+        "instant_payout_fee_percent": "1.5",
+        "micro_boost_price_cents_usd": "200",
+        "micro_boost_hours": "24",
+        "trusted_badge_price_cents_usd": "500",
         "ai_enabled": "1",
         "ai_provider": "openai",
         "ai_model": "gpt-4o-mini",
@@ -96,8 +130,50 @@ def seed_platform_settings():
         db.run("INSERT OR IGNORE INTO platform_settings (key, value) VALUES (?, ?)", (key, value))
 
 
+def ensure_webhook_events_table():
+    db.exec(
+        """
+        CREATE TABLE IF NOT EXISTS webhook_events (
+          id TEXT PRIMARY KEY,
+          provider TEXT NOT NULL,
+          event_id TEXT NOT NULL,
+          event_type TEXT NOT NULL,
+          reference TEXT DEFAULT '',
+          payload_json TEXT DEFAULT '{}',
+          status TEXT DEFAULT 'processing',
+          created_at TEXT DEFAULT (datetime('now')),
+          processed_at TEXT,
+          UNIQUE(provider, event_id)
+        );
+        """
+    )
+    db.exec("CREATE INDEX IF NOT EXISTS idx_webhook_events_reference ON webhook_events(provider, reference)")
+
+
+def ensure_micro_transactions_table():
+    db.exec(
+        """
+        CREATE TABLE IF NOT EXISTS micro_transactions (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          type TEXT NOT NULL,
+          item_id TEXT,
+          amount_cents INTEGER NOT NULL,
+          currency TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'completed',
+          reference TEXT DEFAULT '',
+          metadata_json TEXT DEFAULT '{}',
+          created_at TEXT DEFAULT (datetime('now'))
+        );
+        """
+    )
+    db.exec("CREATE INDEX IF NOT EXISTS idx_micro_transactions_user ON micro_transactions(user_id, created_at)")
+
+
 def apply():
     db.script(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
+    ensure_webhook_events_table()
+    ensure_micro_transactions_table()
 
     ensure_column("user_settings", "notif_messages", "INTEGER DEFAULT 1")
     ensure_column("user_settings", "notif_price_drops", "INTEGER DEFAULT 1")
@@ -158,6 +234,8 @@ def apply():
     ensure_column("payouts", "currency", "TEXT DEFAULT 'NGN'")
     ensure_column("payouts", "recipient_code", "TEXT")
     ensure_column("payouts", "transfer_code", "TEXT")
+    ensure_column("payouts", "net_amount_cents", "INTEGER DEFAULT 0")
+    ensure_column("payouts", "instant", "INTEGER DEFAULT 0")
     ensure_column("favorites", "price_at_add", "REAL")
     ensure_column("items", "is_auction", "INTEGER DEFAULT 0")
     ensure_column("items", "starting_bid", "REAL")
@@ -196,10 +274,33 @@ def apply():
     ensure_column("transactions", "variant_label", "TEXT DEFAULT ''")
     ensure_column("transactions", "quantity", "INTEGER DEFAULT 1")
     ensure_column("transactions", "refunded_cents", "INTEGER DEFAULT 0")
+    ensure_column("transactions", "processing_fee_cents", "INTEGER DEFAULT 0")
+    ensure_column("transactions", "surcharge_cents", "INTEGER DEFAULT 0")
+    ensure_column("transactions", "fx_spread_cents", "INTEGER DEFAULT 0")
+    ensure_column("transactions", "fee_rate", "REAL DEFAULT 0")
+    ensure_column("transactions", "release_available_at", "TEXT")
+    ensure_column("transactions", "risk_hold_reason", "TEXT DEFAULT ''")
+    ensure_column("transactions", "payment_country", "TEXT DEFAULT ''")
+    ensure_column("transactions", "is_international", "INTEGER DEFAULT 0")
+    ensure_column("transactions", "settlement_currency", "TEXT DEFAULT ''")
+    ensure_column("transactions", "payment_provider", "TEXT DEFAULT 'paystack'")
+    ensure_column("transactions", "requires_three_ds", "INTEGER DEFAULT 0")
+    ensure_column("transactions", "three_ds_status", "TEXT DEFAULT ''")
+    ensure_column("transactions", "kyc_gate_required", "INTEGER DEFAULT 0")
+    ensure_column("transactions", "kyc_gate_passed", "INTEGER DEFAULT 0")
+    ensure_column("transactions", "fraud_flags_json", "TEXT DEFAULT '[]'")
+    ensure_column("items", "boosted", "INTEGER DEFAULT 0")
+    ensure_column("items", "boost_expires_at", "TEXT")
+    ensure_column("orders", "processing_fee_cents", "INTEGER DEFAULT 0")
+    ensure_column("orders", "surcharge_cents", "INTEGER DEFAULT 0")
+    ensure_column("orders", "fx_spread_cents", "INTEGER DEFAULT 0")
     ensure_column("carts", "variant_option_id", "TEXT DEFAULT ''")
 
     ensure_column("users", "firebase_uid", "TEXT DEFAULT ''")
     ensure_column("users", "auth_provider", "TEXT DEFAULT 'local'")
+    ensure_column("users", "two_factor_secret", "TEXT DEFAULT ''")
+    ensure_column("users", "two_factor_enabled", "INTEGER DEFAULT 0")
+    ensure_column("users", "two_factor_backup_codes", "TEXT DEFAULT '[]'")
     ensure_column("users", "paystack_customer_code", "TEXT DEFAULT ''")
     ensure_column("subscriptions", "paystack_reference", "TEXT")
     ensure_column("subscriptions", "pending_plan", "TEXT")
@@ -208,6 +309,9 @@ def apply():
     ensure_column("user_settings", "fcm_token", "TEXT DEFAULT ''")
     ensure_column("items", "sold_to", "TEXT")
     ensure_column("users", "identity_verified", "INTEGER DEFAULT 0")
+    ensure_column("users", "trusted_badge", "INTEGER DEFAULT 0")
+    ensure_column("users", "kyc_provider", "TEXT DEFAULT ''")
+    ensure_column("users", "kyc_provider_reference", "TEXT DEFAULT ''")
     ensure_column("users", "store_slug", "TEXT")
     ensure_column("users", "store_banner", "TEXT DEFAULT ''")
     ensure_column("users", "store_description", "TEXT DEFAULT ''")
@@ -228,6 +332,9 @@ def apply():
     ensure_column("verification_requests", "ai_verdict", "TEXT DEFAULT ''")
     ensure_column("verification_requests", "ai_extracted", "TEXT DEFAULT ''")
     ensure_column("verification_requests", "ai_checks", "TEXT DEFAULT ''")
+    ensure_column("verification_requests", "kyc_provider", "TEXT DEFAULT ''")
+    ensure_column("verification_requests", "kyc_provider_reference", "TEXT DEFAULT ''")
+    ensure_column("verification_requests", "kyc_provider_status", "TEXT DEFAULT ''")
     ensure_column("saved_searches", "filters", "TEXT")
 
     db.exec(
@@ -241,6 +348,7 @@ def apply():
 
     ensure_unique_phone_index()
     ensure_unique_store_slug_index()
+    ensure_unique_username_index()
     seed_platform_settings()
 
     from . import search

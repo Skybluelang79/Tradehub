@@ -5,7 +5,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Body
 
-from .. import db
+from .. import config, db, kyc_providers
 from ..deps import require_user
 from ..datetime_util import utc_now
 from ..verification import service
@@ -34,6 +34,9 @@ REQUEST_COLUMNS = [
     "r.ai_verdict",
     "r.ai_extracted",
     "r.ai_checks",
+    "r.kyc_provider",
+    "r.kyc_provider_reference",
+    "r.kyc_provider_status",
 ]
 
 
@@ -105,13 +108,29 @@ def submit_verification(user: dict = Depends(require_user), body: dict = Body(..
         result = service.VerificationResult(decision="pending", notes=[str(err)])
         decision = "pending"
 
+    kyc_session = None
+    provider = kyc_providers.provider_for(getattr(config, "KYC_PROVIDER", "auto"))
+    if provider:
+        try:
+            kyc_session = provider.submit(
+                user_id=user["id"],
+                id_type=id_type,
+                id_number=str(id_number).strip(),
+                id_image_url=id_image_url,
+                selfie_url=selfie_url,
+            )
+        except Exception as err:
+            logger.warning("KYC provider submission error: %s", err)
+            kyc_session = None
+
     request_id = str(uuid.uuid4())
     status = "approved" if decision == "approved" else "pending"
     reviewed_at = utc_now().strftime("%Y-%m-%d %H:%M:%S") if status == "approved" else None
     db.run(
         "INSERT INTO verification_requests "
-        "(id, user_id, id_type, id_number, id_image_url, selfie_url, status, reviewed_at, ai_verdict, ai_extracted, ai_checks) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "(id, user_id, id_type, id_number, id_image_url, selfie_url, status, reviewed_at, ai_verdict, ai_extracted, ai_checks, "
+        "kyc_provider, kyc_provider_reference, kyc_provider_status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             request_id,
             user["id"],
@@ -124,8 +143,16 @@ def submit_verification(user: dict = Depends(require_user), body: dict = Body(..
             decision,
             json.dumps(result.extracted, default=str),
             json.dumps(result.checks, default=str),
+            (kyc_session or {}).get("provider") or "",
+            (kyc_session or {}).get("reference") or "",
+            (kyc_session or {}).get("status") or "",
         ),
     )
+    if kyc_session and user_row is not None:
+        db.run(
+            "UPDATE users SET kyc_provider = ?, kyc_provider_reference = ? WHERE id = ?",
+            ((kyc_session or {}).get("provider") or "", (kyc_session or {}).get("reference") or "", user["id"]),
+        )
 
     if status == "approved":
         db.run("UPDATE users SET identity_verified = 1 WHERE id = ?", (user["id"],))
@@ -141,4 +168,4 @@ def submit_verification(user: dict = Depends(require_user), body: dict = Body(..
             "Your seller verification request has been submitted and is pending review.",
         )
 
-    return {"request": get_latest(user["id"])}
+    return {"request": get_latest(user["id"]), "kycSession": kyc_session}

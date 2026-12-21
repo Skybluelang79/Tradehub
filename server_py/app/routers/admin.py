@@ -7,14 +7,15 @@ import sys
 import time
 import uuid
 
+import jwt
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
-from .. import config, db
+from .. import config, db, totp
 from ..ai import AI_PROMPT_DEFAULTS, AI_PROVIDERS, ai_config, has_llm
 from ..deps import require_admin
 from ..email import send_notification_email
 from ..notifications import notify
-from ..security import generate_token
+from ..security import generate_token, decode_token
 from .payments import refund_txn
 
 logger = logging.getLogger("tradehub")
@@ -129,6 +130,7 @@ def _replace_database(buffer):
 def admin_login(request: Request, body: dict = Body(...)):
     email = body.get("email")
     password = body.get("password")
+    code = body.get("code") or body.get("twoFactorCode")
     forwarded = request.headers.get("x-forwarded-for") if request else None
     ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request and request.client else "unknown")
     recent = _recent_admin_failures(ip)
@@ -137,13 +139,49 @@ def admin_login(request: Request, body: dict = Body(...)):
     if not secrets.compare_digest(str(email), ADMIN_EMAIL) or not secrets.compare_digest(str(password or ""), config.ADMIN_PASSWORD):
         recent.append(time.time())
         raise HTTPException(status_code=401, detail={"error": "Invalid admin credentials"})
-    _ADMIN_LOGIN_ATTEMPTS.pop(ip, None)
     admin_id = ensure_admin_row()
+    admin = db.get("SELECT * FROM users WHERE id = ?", (admin_id,))
+    if admin and admin.get("two_factor_enabled"):
+        if not code:
+            challenge = jwt.encode({"userId": admin_id, "purpose": "admin_2fa_login", "exp": int(time.time()) + 300}, config.JWT_SECRET, algorithm="HS256")
+            return {"twoFactorRequired": True, "challengeToken": challenge}
+        if not (admin.get("two_factor_secret") and totp.verify_totp(admin["two_factor_secret"], code)):
+            remaining = totp.consume_backup_code(admin.get("two_factor_backup_codes") or "[]", code)
+            if remaining is None:
+                recent.append(time.time())
+                raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
+            db.run("UPDATE users SET two_factor_backup_codes = ?, updated_at = datetime('now') WHERE id = ?", (json.dumps(remaining), admin_id))
+    _ADMIN_LOGIN_ATTEMPTS.pop(ip, None)
     # Carry the same `isAdmin` claim the Node backend signs, so an admin token
     # issued here is still accepted if the frontend is later pointed at the
     # Node server (its adminAuth gate checks decoded.isAdmin).
     token = generate_token(admin_id, isAdmin=True)
     _log_audit(admin_id, "admin_login", "user", admin_id)
+    return {"token": token}
+
+
+@router.post("/2fa/verify-login")
+def admin_verify_2fa(request: Request, body: dict = Body(...)):
+    challenge_token = body.get("challengeToken")
+    code = body.get("code")
+    if not challenge_token or not code:
+        raise HTTPException(status_code=400, detail={"error": "Challenge token and code are required"})
+    try:
+        decoded = jwt.decode(challenge_token, config.JWT_SECRET, algorithms=["HS256"])
+    except Exception:
+        raise HTTPException(status_code=401, detail={"error": "Your sign-in session expired. Please log in again."})
+    if decoded.get("purpose") != "admin_2fa_login":
+        raise HTTPException(status_code=401, detail={"error": "Invalid sign-in challenge"})
+    admin = db.get("SELECT * FROM users WHERE id = ?", (decoded.get("userId"),))
+    if not admin or not admin.get("is_admin"):
+        raise HTTPException(status_code=401, detail={"error": "Invalid sign-in challenge"})
+    if not (admin.get("two_factor_secret") and totp.verify_totp(admin.get("two_factor_secret"), code)):
+        remaining = totp.consume_backup_code(admin.get("two_factor_backup_codes") or "[]", code)
+        if remaining is None:
+            raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
+        db.run("UPDATE users SET two_factor_backup_codes = ?, updated_at = datetime('now') WHERE id = ?", (json.dumps(remaining), admin["id"]))
+    token = generate_token(admin["id"], isAdmin=True)
+    _log_audit(admin["id"], "admin_login", "user", admin["id"])
     return {"token": token}
 
 
@@ -960,6 +998,22 @@ def update_platform_settings(body: dict = Body(...), admin: dict = Depends(requi
         "support_email",
         "maintenance_mode",
         "platform_fee_percent",
+        "gift_card_fee_percent",
+        "gift_card_premium_fee_percent",
+        "international_card_surcharge_percent",
+        "fx_spread_percent",
+        "usd_settlement_enabled",
+        "three_ds_enabled",
+        "three_ds_min_cents_usd",
+        "kyc_gate_enabled",
+        "kyc_gate_min_cents_usd",
+        "first_time_international_hold_hours",
+        "mobile_money_provider",
+        "kyc_provider",
+        "instant_payout_fee_percent",
+        "micro_boost_price_cents_usd",
+        "micro_boost_hours",
+        "trusted_badge_price_cents_usd",
         "tax_percent",
         "tax_label",
         "tax_inclusive",

@@ -1,6 +1,8 @@
 DEFAULT_CURRENCY = "NGN"
 
-PAYSTACK_CURRENCIES = ["NGN", "GHS", "KES", "ZAR", "UGX"]
+# Paystack can settle supported currencies; USD is enabled when a USD
+# domiciliary settlement account is configured on the merchant dashboard.
+PAYSTACK_CURRENCIES = ["NGN", "GHS", "KES", "ZAR", "UGX", "USD"]
 
 AFRICAN_CURRENCIES = [
     {"code": "USD", "symbol": "$"},

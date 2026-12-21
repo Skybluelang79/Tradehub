@@ -144,36 +144,36 @@ def complete_gift_card_purchase(purchase_id):
 
 
 def redeem_gift_card(code, user_id):
-    card = db.get(
-        "SELECT * FROM gift_cards WHERE UPPER(code) = ?", (str(code or "").strip().upper(),)
-    )
-    if not card:
-        raise ValueError("Invalid gift card code")
-    if card["status"] == "redeemed":
-        raise ValueError("Gift card already redeemed")
-    if card["status"] == "voided":
-        raise ValueError("Gift card has been voided")
-    if card["balance_cents"] <= 0:
-        raise ValueError("Gift card has no balance")
-    expires = parse_iso(card.get("expires_at"))
-    if expires and expires < utc_now():
-        raise ValueError("Gift card has expired")
+    with db.transaction():
+        card = db.get(
+            "SELECT * FROM gift_cards WHERE UPPER(code) = ?", (str(code or "").strip().upper(),)
+        )
+        if not card:
+            raise ValueError("Invalid gift card code")
+        if card["status"] == "redeemed":
+            raise ValueError("Gift card already redeemed")
+        if card["status"] == "voided":
+            raise ValueError("Gift card has been voided")
+        if card["balance_cents"] <= 0:
+            raise ValueError("Gift card has no balance")
+        expires = parse_iso(card.get("expires_at"))
+        if expires and expires < utc_now():
+            raise ValueError("Gift card has expired")
 
-    balance = card["balance_cents"]
-    claimed = db.run(
-        "UPDATE gift_cards SET status = 'redeemed', balance_cents = 0, redeemed_by = ?, "
-        "redeemed_at = datetime('now') WHERE id = ? AND status = 'active' AND balance_cents = ?",
-        (user_id, card["id"], balance),
-    )
-    if not claimed.get("changes"):
-        # Another concurrent redemption won the race; do not credit twice.
-        raise ValueError("Gift card already redeemed")
-    get_wallet(user_id)
-    db.run(
-        "UPDATE wallets SET credit_cents = credit_cents + ?, updated_at = datetime('now') WHERE user_id = ?",
-        (balance, user_id),
-    )
-    return balance
+        balance = card["balance_cents"]
+        claimed = db.run(
+            "UPDATE gift_cards SET status = 'redeemed', balance_cents = 0, redeemed_by = ?, "
+            "redeemed_at = datetime('now') WHERE id = ? AND status = 'active' AND balance_cents = ?",
+            (user_id, card["id"], balance),
+        )
+        if not claimed.get("changes"):
+            raise ValueError("Gift card already redeemed")
+        get_wallet(user_id)
+        db.run(
+            "UPDATE wallets SET credit_cents = credit_cents + ?, updated_at = datetime('now') WHERE user_id = ?",
+            (balance, user_id),
+        )
+        return balance
 
 
 # ---- Brands -------------------------------------------------------------------

@@ -28,7 +28,12 @@ function payWithCard({
   onSuccess,
   onClose,
   onError,
+  authorizationUrl,
 }) {
+  if (authorizationUrl) {
+    window.location.href = authorizationUrl;
+    return Promise.resolve();
+  }
   return loadPaystack().then((PaystackPop) => {
     const setup = {
       key: publicKey,

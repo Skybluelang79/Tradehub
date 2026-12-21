@@ -27,6 +27,8 @@ export default function Cart({ onClose }) {
   const [useSavedCard, setUseSavedCard] = useState(false);
   const [shippingAddressId, setShippingAddressId] = useState('');
   const [completedOrderId, setCompletedOrderId] = useState('');
+  const [quote, setQuote] = useState(null);
+  const [quoteBusy, setQuoteBusy] = useState(false);
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -46,6 +48,27 @@ export default function Cart({ onClose }) {
       })
       .catch(() => {});
   }, [isAuthenticated, refreshCart]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !cart.length) { setQuote(null); return; }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setQuoteBusy(true);
+      try {
+        const payload = { method: method === 'gift_card' ? 'card' : method };
+        if (shippingAddressId) payload.shippingAddressId = shippingAddressId;
+        if (method === 'gift_card' && giftCode.trim()) payload.giftCardCode = giftCode.trim();
+        if (promoCode.trim()) payload.promoCode = promoCode.trim();
+        const res = await api.payments.cart.quote(payload);
+        if (!cancelled) setQuote(res.quote || null);
+      } catch {
+        if (!cancelled) setQuote(null);
+      } finally {
+        if (!cancelled) setQuoteBusy(false);
+      }
+    }, 250);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [isAuthenticated, cart, method, shippingAddressId, promoCode, giftCode]);
 
   const subtotalCents = cart.reduce((s, it) => s + Math.round((it.sale_price || it.price) * it.quantity * 100), 0);
   const itemCount = cart.reduce((s, it) => s + it.quantity, 0);
@@ -277,8 +300,35 @@ export default function Cart({ onClose }) {
             <div className="cart-summary">
               <div className="cart-summary-row">
                 <span>Subtotal</span>
-                <span>{formatPrice(subtotalCents / 100)}</span>
+                <span>{formatPrice((quote?.subtotalCents ?? subtotalCents) / 100)}</span>
               </div>
+              {quote?.shippingCents > 0 && (
+                <div className="cart-summary-row"><span>Shipping</span><span>{formatPrice(quote.shippingCents / 100)}</span></div>
+              )}
+              {quote?.taxCents > 0 && (
+                <div className="cart-summary-row"><span>Tax</span><span>{formatPrice(quote.taxCents / 100)}</span></div>
+              )}
+              {quote?.fxSpreadCents > 0 && (
+                <div className="cart-summary-row"><span>FX conversion spread</span><span>{formatPrice(quote.fxSpreadCents / 100)}</span></div>
+              )}
+              {quote?.processingFeeCents > 0 && (
+                <div className="cart-summary-row"><span>Payment processing</span><span>{formatPrice(quote.processingFeeCents / 100)}</span></div>
+              )}
+              {quote?.surchargeCents > 0 && (
+                <div className="cart-summary-row"><span>International card surcharge</span><span>{formatPrice(quote.surchargeCents / 100)}</span></div>
+              )}
+              {quote?.discountCents > 0 && (
+                <div className="cart-summary-row"><span>Discount</span><span>-{formatPrice(quote.discountCents / 100)}</span></div>
+              )}
+              {quote?.creditCents > 0 && (
+                <div className="cart-summary-row"><span>Store credit / gift card</span><span>-{formatPrice(quote.creditCents / 100)}</span></div>
+              )}
+              <div className="cart-summary-row cart-summary-total">
+                <span>Total</span>
+                <span>{formatPrice((quote?.totalCents ?? subtotalCents) / 100)}</span>
+              </div>
+              {quote?.feeNote && <p className="cart-fee-note">{quote.feeNote}</p>}
+              {quoteBusy && <p className="cart-fee-note">Updating total…</p>}
 
               <ShippingAddressSelect
                 value={shippingAddressId}
@@ -351,7 +401,7 @@ export default function Cart({ onClose }) {
                   onClick={handleCheckout}
                   disabled={busy}
                 >
-                  {busy ? 'Processing…' : `Checkout · ${formatPrice(subtotalCents / 100)}`}
+                  {busy ? 'Processing...' : `Checkout - ${formatPrice((quote?.chargeCents ?? quote?.totalCents ?? subtotalCents) / 100)}`}
                 </button>
               )}
               <p className="cart-escrow-note">Payments are held in escrow until you confirm you received your item.</p>

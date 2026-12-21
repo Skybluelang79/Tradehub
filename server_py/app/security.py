@@ -11,6 +11,10 @@ ACCESS_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
 REFRESH_TOKEN_TTL = timedelta(days=30)
 
 
+def utc_now_ts():
+    return int(time.time())
+
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 

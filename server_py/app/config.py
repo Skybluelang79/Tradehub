@@ -71,6 +71,45 @@ PAYSTACK_WEBHOOK_SECRET = os.environ.get("PAYSTACK_WEBHOOK_SECRET", "")
 PAYSTACK_BANK_TRANSFER_ENABLED = os.environ.get("PAYSTACK_BANK_TRANSFER_ENABLED", "true") != "false"
 PAYSTACK_BANK_TRANSFER_EXPIRES_AT = os.environ.get("PAYSTACK_BANK_TRANSFER_EXPIRES_AT", "")
 PAYSTACK_BANK_COUNTRY = os.environ.get("PAYSTACK_BANK_COUNTRY", "nigeria")
+PAYSTACK_SETTLEMENT_CURRENCY = os.environ.get("PAYSTACK_SETTLEMENT_CURRENCY", "")
+PAYSTACK_USD_SETTLEMENT_ENABLED = os.environ.get("PAYSTACK_USD_SETTLEMENT_ENABLED", "false").lower() == "true" or PAYSTACK_SETTLEMENT_CURRENCY.upper() == "USD"
+PAYSTACK_3DS_ENABLED = os.environ.get("PAYSTACK_3DS_ENABLED", "true").lower() != "false"
+PAYSTACK_3DS_MIN_CENTS_USD = int(os.environ.get("PAYSTACK_3DS_MIN_CENTS_USD", "10000"))
+KYC_GATE_ENABLED = os.environ.get("KYC_GATE_ENABLED", "true").lower() != "false"
+KYC_GATE_MIN_CENTS_USD = int(os.environ.get("KYC_GATE_MIN_CENTS_USD", "100000"))
+FIRST_TIME_INTERNATIONAL_HOLD_HOURS = int(os.environ.get("FIRST_TIME_INTERNATIONAL_HOLD_HOURS", "48"))
+PAYMENT_MOBILE_MONEY_PROVIDER = os.environ.get("PAYMENT_MOBILE_MONEY_PROVIDER", "auto").lower()
+KYC_PROVIDER = os.environ.get("KYC_PROVIDER", "auto").lower()
+PAYSTACK_INTERNATIONAL_CARD_SURCHARGE_PERCENT = float(os.environ.get("PAYSTACK_INTERNATIONAL_CARD_SURCHARGE_PERCENT", "3.9"))
+PAYSTACK_LOCAL_CARD_FEE_PERCENT = float(os.environ.get("PAYSTACK_LOCAL_CARD_FEE_PERCENT", "1.5"))
+PAYSTACK_LOCAL_CARD_FEE_CAP_NGN = float(os.environ.get("PAYSTACK_LOCAL_CARD_FEE_CAP_NGN", "2000"))
+PAYSTACK_TRANSFER_FEE_PERCENT = float(os.environ.get("PAYSTACK_TRANSFER_FEE_PERCENT", "1.5"))
+PAYSTACK_TRANSFER_FEE_CAP_NGN = float(os.environ.get("PAYSTACK_TRANSFER_FEE_CAP_NGN", "100"))
+FX_SPREAD_PERCENT = float(os.environ.get("FX_SPREAD_PERCENT", "2.0"))
+INTERNATIONAL_DIGITAL_HOLD_HOURS = int(os.environ.get("INTERNATIONAL_DIGITAL_HOLD_HOURS", "48"))
+GIFT_CARD_CATEGORIES = [s.strip().lower() for s in os.environ.get("GIFT_CARD_CATEGORIES", "gift_card,gift_cards,giftcard,digital_gift_card").split(",") if s.strip()]
+
+FLUTTERWAVE_SECRET_KEY = os.environ.get("FLUTTERWAVE_SECRET_KEY", "")
+FLUTTERWAVE_PUBLIC_KEY = os.environ.get("FLUTTERWAVE_PUBLIC_KEY", "")
+FLUTTERWAVE_WEBHOOK_SECRET = os.environ.get("FLUTTERWAVE_WEBHOOK_SECRET", "")
+FLUTTERWAVE_BASE_URL = os.environ.get("FLUTTERWAVE_BASE_URL", "https://api.flutterwave.com/v3")
+
+FINCRA_SECRET_KEY = os.environ.get("FINCRA_SECRET_KEY", "")
+FINCRA_PUBLIC_KEY = os.environ.get("FINCRA_PUBLIC_KEY", "")
+FINCRA_WEBHOOK_SECRET = os.environ.get("FINCRA_WEBHOOK_SECRET", "")
+FINCRA_BASE_URL = os.environ.get("FINCRA_BASE_URL", "https://api.fincra.com")
+
+SMILE_ID_PARTNER_ID = os.environ.get("SMILE_ID_PARTNER_ID", "")
+SMILE_ID_API_KEY = os.environ.get("SMILE_ID_API_KEY", "")
+SMILE_ID_CALLBACK_URL = os.environ.get("SMILE_ID_CALLBACK_URL", "")
+DOJAH_APP_ID = os.environ.get("DOJAH_APP_ID", "")
+DOJAH_API_KEY = os.environ.get("DOJAH_API_KEY", "")
+DOJAH_BASE_URL = os.environ.get("DOJAH_BASE_URL", "https://api.dojah.io")
+
+INSTANT_PAYOUT_FEE_PERCENT = float(os.environ.get("INSTANT_PAYOUT_FEE_PERCENT", "1.5"))
+BOOST_PRICE_CENTS_USD = int(os.environ.get("BOOST_PRICE_CENTS_USD", "200"))
+BOOST_DURATION_HOURS = int(os.environ.get("BOOST_DURATION_HOURS", "24"))
+KYC_BADGE_FEE_CENTS_USD = int(os.environ.get("KYC_BADGE_FEE_CENTS_USD", "500"))
 DEMO_MODE = os.environ.get("DEMO_MODE", "false").lower() == "true"
 
 APP_URL = os.environ.get("APP_URL", "http://localhost:5173")
