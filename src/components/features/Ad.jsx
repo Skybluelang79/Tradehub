@@ -13,6 +13,36 @@ const DISMISS_KEYS = {
 };
 
 const DISMISS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const ADSENSE_CLIENT = import.meta.env.VITE_ADSENSE_CLIENT || '';
+const ADSENSE_BANNER_SLOT = import.meta.env.VITE_ADSENSE_BANNER_SLOT || '';
+
+function AdSenseUnit({ client, slot, format = 'auto' }) {
+  useEffect(() => {
+    if (!client || !slot) return;
+    const src = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${encodeURIComponent(client)}`;
+    if (!document.querySelector(`script[src="${src}"]`)) {
+      const script = document.createElement('script');
+      script.src = src;
+      script.async = true;
+      script.crossOrigin = 'anonymous';
+      document.head.appendChild(script);
+    }
+    try {
+      (window.adsbygoogle = window.adsbygoogle || []).push({});
+    } catch {}
+  }, [client, slot]);
+
+  return (
+    <ins
+      className="adsbygoogle"
+      style={{ display: 'block' }}
+      data-ad-client={client}
+      data-ad-slot={slot}
+      data-ad-format={format}
+      data-full-width-responsive="true"
+    />
+  );
+}
 
 function usePersistentDismissal(key) {
   const [dismissed, setDismissed] = useState(() => {
@@ -121,6 +151,21 @@ const pushes = [
 ];
 
 export function AdBanner({ className = '' }) {
+  if (ADSENSE_CLIENT && ADSENSE_BANNER_SLOT) {
+    return <AdSenseBanner className={className} />;
+  }
+  return <PromoBanner className={className} />;
+}
+
+function AdSenseBanner({ className = '' }) {
+  return (
+    <div className={`ad-banner ad-banner-adsense ${className}`}>
+      <AdSenseUnit client={ADSENSE_CLIENT} slot={ADSENSE_BANNER_SLOT} />
+    </div>
+  );
+}
+
+function PromoBanner({ className = '' }) {
   const [current, setCurrent] = useState(0);
   const [dismissed, dismiss] = usePersistentDismissal(DISMISS_KEYS.banner);
   const { goHome } = useAdNavigation();

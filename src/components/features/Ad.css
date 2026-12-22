@@ -6,6 +6,11 @@
   background: var(--surface);
 }
 
+.ad-banner-adsense {
+  padding: 8px;
+  min-height: 100px;
+}
+
 .ad-dismiss {
   position: absolute;
   top: 8px;
