@@ -40,16 +40,20 @@ def _mime(file):
     return str(file.content_type or "")
 
 
-async def _read_limited(file, limit):
+async def _read_limited(file, limit, kind="File"):
     chunks = []
     total = 0
+    max_mb = max(1, int(limit / (1024 * 1024)))
     while True:
         chunk = await file.read(1024 * 1024)
         if not chunk:
             break
         total += len(chunk)
         if total > limit:
-            raise HTTPException(status_code=400, detail={"error": "File too large. Maximum size is 5MB."})
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"{kind} too large. Maximum size is {max_mb}MB."},
+            )
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -96,6 +100,13 @@ def _validate_attachment(file):
         raise HTTPException(status_code=400, detail={"error": "File type not supported for chat attachments"})
 
 
+def _safe_ext(filename):
+    ext = _ext(filename).lower()
+    if not ext or not ext[1:].isalnum():
+        return ""
+    return ext
+
+
 @router.post("")
 async def upload_images(
     images: list[UploadFile] = File(default=[]),
@@ -106,8 +117,10 @@ async def upload_images(
     files = []
     for f in images:
         _validate_image(f)
-        ext = _ext(f.filename)
-        data = await _read_limited(f, IMAGE_MAX)
+        ext = _safe_ext(f.filename)
+        if ext not in IMAGE_EXTS:
+            raise HTTPException(status_code=400, detail={"error": "Only image files are allowed"})
+        data = await _read_limited(f, IMAGE_MAX, "Image")
         stored = _save(data, ext)
         files.append({"url": f"/uploads/{stored}", "filename": stored})
     return {"files": files}
@@ -121,8 +134,10 @@ async def upload_single(
     if image is None or not image.filename:
         raise HTTPException(status_code=400, detail={"error": "No file uploaded"})
     _validate_image(image)
-    ext = _ext(image.filename)
-    data = await _read_limited(image, IMAGE_MAX)
+    ext = _safe_ext(image.filename)
+    if ext not in IMAGE_EXTS:
+        raise HTTPException(status_code=400, detail={"error": "Only image files are allowed"})
+    data = await _read_limited(image, IMAGE_MAX, "Image")
     stored = _save(data, ext)
     return {"file": {"url": f"/uploads/{stored}", "filename": image.filename}}
 
@@ -135,8 +150,11 @@ async def upload_attachment(
     if file is None or not file.filename:
         raise HTTPException(status_code=400, detail={"error": "No file uploaded"})
     _validate_attachment(file)
-    data = await _read_limited(file, ATTACHMENT_MAX)
-    stored = _save(data, _ext(file.filename))
+    ext = _safe_ext(file.filename)
+    if not ext or ext.lstrip(".") not in (IMAGE_TYPES + DOC_TYPES + ARCHIVE_TYPES + AUDIO_TYPES + VIDEO_TYPES):
+        raise HTTPException(status_code=400, detail={"error": "File type not supported for chat attachments"})
+    data = await _read_limited(file, ATTACHMENT_MAX, "File")
+    stored = _save(data, ext)
     return {
         "file": {
             "url": f"/uploads/{stored}",

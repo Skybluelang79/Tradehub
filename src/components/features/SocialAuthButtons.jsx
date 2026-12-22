@@ -174,28 +174,43 @@ export default function SocialAuthButtons({ onClose, onTwoFactorRequired, onEnro
     }
   };
 
+  const isConfigured = (platformId) => {
+    if (firebaseEnabled) return true;
+    if (platformId === 'google') return !!googleClientId;
+    if (platformId === 'facebook') return !!facebookAppId;
+    return false;
+  };
+
   const handleSelect = (platform) => {
     setShowOptions(false);
+    if (!isConfigured(platform.id)) {
+      addToast(`${platform.name} login is not configured yet. Set the required env keys.`, 'error');
+      return;
+    }
     if (firebaseEnabled) {
       handleFirebase(platform);
       return;
     }
     if (platform.id === 'google') handleGoogle();
     else if (platform.id === 'facebook') handleFacebook();
-    else addToast(`${platform.name} login is not configured yet`, 'error');
   };
 
-  const providers = [];
-  if (firebaseEnabled) {
-    PLATFORMS.filter((platform) => platform.quick).forEach((platform) => {
-      providers.push({ ...platform, onClick: () => handleFirebase(platform) });
-    });
-  } else {
-    if (googleClientId) providers.push({ id: 'google', name: 'Google', icon: GoogleIcon, onClick: handleGoogle });
-    if (facebookAppId) providers.push({ id: 'facebook', name: 'Facebook', icon: FacebookIcon, onClick: handleFacebook });
-  }
-
-  if (providers.length === 0) return null;
+  const providers = PLATFORMS.filter((platform) => platform.quick).map((platform) => {
+    const configured = isConfigured(platform.id);
+    return {
+      ...platform,
+      configured,
+      onClick: () => {
+        if (!configured) {
+          addToast(`${platform.name} login is not configured yet. Set the required env keys.`, 'error');
+          return;
+        }
+        if (firebaseEnabled) handleFirebase(platform);
+        else if (platform.id === 'google') handleGoogle();
+        else if (platform.id === 'facebook') handleFacebook();
+      },
+    };
+  });
 
   return (
     <div className="social-auth">
@@ -206,52 +221,57 @@ export default function SocialAuthButtons({ onClose, onTwoFactorRequired, onEnro
       <div className="social-auth-row">
         {providers.map((provider) => {
           const Icon = provider.icon;
+          const label = busy === provider.id ? 'Signing in...' : provider.name;
           return (
             <button
               key={provider.id}
               type="button"
-              className="social-auth-btn"
+              className={`social-auth-btn ${!provider.configured ? 'is-unconfigured' : ''}`}
               onClick={provider.onClick}
               disabled={!!busy}
               aria-label={`Continue with ${provider.name}`}
+              title={provider.configured ? `Continue with ${provider.name}` : `${provider.name} login is not configured yet`}
             >
               {busy === provider.id ? <span className="social-auth-spinner" /> : <Icon />}
-              <span>{busy === provider.id ? 'Signing in…' : provider.name}</span>
+              <span>{label}</span>
             </button>
           );
         })}
       </div>
 
-      {firebaseEnabled && (
-        <button
-          type="button"
-          className="social-more-btn"
-          onClick={() => setShowOptions((v) => !v)}
-          disabled={!!busy}
-        >
-          <span className={`social-more-caret ${showOptions ? 'open' : ''}`} />
-          More options
-        </button>
-      )}
+      <button
+        type="button"
+        className="social-more-btn"
+        onClick={() => setShowOptions((v) => !v)}
+        disabled={!!busy}
+      >
+        <span className={`social-more-caret ${showOptions ? 'open' : ''}`} />
+        More options
+      </button>
 
-      {firebaseEnabled && showOptions && (
+      {showOptions && (
         <div className="social-options-panel">
           {PLATFORMS.map((platform) => {
             const PlatformIcon = platform.icon;
+            const configured = isConfigured(platform.id);
             return (
               <button
                 key={platform.id}
                 type="button"
-                className="social-option"
+                className={`social-option ${!configured ? 'is-unconfigured' : ''}`}
                 onClick={() => handleSelect(platform)}
                 disabled={!!busy}
+                title={configured ? `Continue with ${platform.name}` : `${platform.name} login is not configured yet`}
               >
                 <PlatformIcon />
                 <span className="social-option-name">{platform.name}</span>
-                <span className="social-option-hint">Continue</span>
+                <span className="social-option-hint">{configured ? 'Continue' : 'Not configured'}</span>
               </button>
             );
           })}
+          {!firebaseEnabled && (
+            <p className="social-config-note">Direct Google/Facebook use their own keys. Other providers require Firebase config.</p>
+          )}
         </div>
       )}
     </div>

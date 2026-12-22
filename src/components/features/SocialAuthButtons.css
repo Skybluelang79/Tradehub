@@ -53,6 +53,18 @@
   cursor: default;
 }
 
+.social-auth-btn.is-unconfigured {
+  opacity: 0.65;
+  color: var(--text-tertiary);
+  border-style: dashed;
+}
+
+.social-auth-btn.is-unconfigured:hover:not(:disabled) {
+  background: var(--background);
+  border-color: var(--border);
+  transform: none;
+}
+
 .social-auth-spinner {
   width: 18px;
   height: 18px;
@@ -142,5 +154,21 @@
 .social-option-hint {
   font-size: 12px;
   font-weight: 500;
+  color: var(--text-tertiary);
+}
+
+.social-option.is-unconfigured {
+  color: var(--text-tertiary);
+  cursor: default;
+}
+
+.social-option.is-unconfigured .social-option-hint {
+  color: var(--warning, var(--text-tertiary));
+}
+
+.social-config-note {
+  margin: 6px 10px 4px;
+  font-size: 11px;
+  line-height: 1.4;
   color: var(--text-tertiary);
 }

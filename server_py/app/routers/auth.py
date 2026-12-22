@@ -1,4 +1,5 @@
 import logging
+import re
 import uuid
 from datetime import timedelta
 from urllib.parse import quote
@@ -14,6 +15,8 @@ logger = logging.getLogger("tradehub")
 
 router = APIRouter()
 
+PHONE_RE = re.compile(r"^\+?[0-9()\-\s]{7,20}$")
+
 LOGIN_PROFILE = "id, name, username, email, avatar, bio, phone, verified, rating, review_count, created_at"
 
 
@@ -23,6 +26,61 @@ def _iso(delta):
 
 def _dev_mode():
     return config.ALLOW_DEV_TOKENS and config.IS_PRODUCTION is False and not config.EMAIL_CONFIGURED
+
+
+def _validate_profile_fields(*, name=None, username=None, bio=None, phone=None, avatar=None, location=None):
+    details = []
+    if name is not None:
+        name = str(name).strip()
+        if not name or len(name) > 100:
+            details.append("name: Name must be 1-100 characters")
+    if username is not None:
+        username = str(username).strip()
+        if username:
+            err = username_error(username)
+            if err:
+                details.append(f"username: {err}")
+    if bio is not None and len(str(bio)) > 500:
+        details.append("bio: Bio must be at most 500 characters")
+    if phone is not None:
+        phone = str(phone).strip()
+        if phone and not PHONE_RE.match(phone):
+            details.append("phone: Invalid phone number")
+    if avatar is not None:
+        avatar = str(avatar).strip()
+        if avatar and not (avatar.startswith("https://") or avatar.startswith("http://") or avatar.startswith("/uploads/")):
+            details.append("avatar: Avatar must be an uploaded image URL")
+        if len(avatar) > 500:
+            details.append("avatar: Avatar URL is too long")
+    if location is not None:
+        if not isinstance(location, dict):
+            details.append("location: Location must be an object")
+        else:
+            addr = str(location.get("address") or "")
+            if len(addr) > 200:
+                details.append("location.address: Address is too long")
+            for key in ("lat", "lng"):
+                if key in location and location[key] is not None and location[key] != "":
+                    try:
+                        val = float(location[key])
+                    except (TypeError, ValueError):
+                        details.append(f"location.{key}: Must be a number")
+                        continue
+                    if key == "lat" and not (-90 <= val <= 90):
+                        details.append("location.lat: Must be between -90 and 90")
+                    if key == "lng" and not (-180 <= val <= 180):
+                        details.append("location.lng: Must be between -180 and 180")
+    if details:
+        raise_validation(details)
+
+
+def _ensure_username_available(username, *, exclude_user_id=None):
+    username = str(username or "").strip()
+    if not username:
+        return
+    row = db.get("SELECT id FROM users WHERE LOWER(username) = LOWER(?)", (username,))
+    if row and row["id"] != exclude_user_id:
+        raise HTTPException(status_code=409, detail={"error": "Username already taken"})
 
 
 @router.post("/signup", status_code=201)
@@ -40,24 +98,27 @@ def signup(body: dict = Body(...)):
         details.append("email: Invalid email address")
     if len(password) < 6 or len(password) > 128:
         details.append("password: Password must be at least 6 characters")
-    if username:
-        err = username_error(username)
-        if err:
-            details.append(f"username: {err}")
     if len(referral_code) > 30:
         details.append("referralCode: must be at most 30 characters")
     if details:
         raise_validation(details)
+    _validate_profile_fields(name=name, username=username or None)
 
     if db.get("SELECT id FROM users WHERE email = ?", (email,)):
         raise HTTPException(status_code=409, detail={"error": "Email already registered"})
+    _ensure_username_available(username)
 
     user_id = str(uuid.uuid4())
     avatar = f"https://api.dicebear.com/7.x/avataaars/svg?seed={quote(name, safe='')}"
-    db.run(
-        "INSERT INTO users (id, name, username, email, password, avatar) VALUES (?, ?, ?, ?, ?, ?)",
-        (user_id, name, username, email, security.hash_password(password), avatar),
-    )
+    try:
+        db.run(
+            "INSERT INTO users (id, name, username, email, password, avatar) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, name, username, email, security.hash_password(password), avatar),
+        )
+    except Exception as err:
+        if "UNIQUE" in str(err).upper():
+            raise HTTPException(status_code=409, detail={"error": "Email or username already registered"})
+        raise
 
     if referral_code:
         try:
@@ -301,9 +362,11 @@ def search_users(q: str = "", page: int = 1, limit: int = 20):
 def batch_users(ids: str = ""):
     if not ids:
         raise HTTPException(status_code=400, detail={"error": "ids query parameter required (comma-separated)"})
-    id_list = [x for x in ids.split(",") if x]
+    id_list = [x.strip() for x in ids.split(",") if x.strip()]
     if not id_list:
         return {"users": []}
+    if len(id_list) > 100:
+        raise HTTPException(status_code=400, detail={"error": "Too many ids (max 100)"})
     placeholders = ",".join("?" for _ in id_list)
     users = db.all(
         f"SELECT id, name, avatar, bio, verified, rating, review_count FROM users WHERE id IN ({placeholders})",
@@ -321,16 +384,22 @@ def me(user: dict = Depends(require_user)):
 def update_me(user: dict = Depends(require_user), body: dict = Body(...)):
     updates = []
     params = []
+    _validate_profile_fields(
+        name=body.get("name") if "name" in body else None,
+        username=body.get("username") if "username" in body else None,
+        bio=body.get("bio") if "bio" in body else None,
+        phone=body.get("phone") if "phone" in body else None,
+        avatar=body.get("avatar") if "avatar" in body else None,
+        location=body.get("location") if "location" in body else None,
+    )
 
     for field in ("name", "username", "bio", "phone", "avatar"):
         if field in body:
             value = body[field]
-            if field == "username":
-                value = (value or "").strip()
-                if value:
-                    err = username_error(value)
-                    if err:
-                        raise_validation([f"username: {err}"])
+            if field in ("name", "username", "bio", "phone", "avatar"):
+                value = "" if value is None else str(value).strip()
+            if field == "username" and value:
+                _ensure_username_available(value, exclude_user_id=user["id"])
             updates.append(f"{field} = ?")
             params.append(value)
 
@@ -338,20 +407,25 @@ def update_me(user: dict = Depends(require_user), body: dict = Body(...)):
     if location is not None:
         if "address" in location:
             updates.append("location_address = ?")
-            params.append(location["address"])
+            params.append(str(location.get("address") or "").strip())
         if "lat" in location:
             updates.append("location_lat = ?")
-            params.append(location["lat"])
+            params.append(None if location["lat"] in (None, "") else float(location["lat"]))
         if "lng" in location:
             updates.append("location_lng = ?")
-            params.append(location["lng"])
+            params.append(None if location["lng"] in (None, "") else float(location["lng"]))
 
     if not updates:
         raise HTTPException(status_code=400, detail={"error": "No fields to update"})
 
     updates.append("updated_at = datetime('now')")
     params.append(user["id"])
-    db.run(f"UPDATE users SET {', '.join(updates)} WHERE id = ?", tuple(params))
+    try:
+        db.run(f"UPDATE users SET {', '.join(updates)} WHERE id = ?", tuple(params))
+    except Exception as err:
+        if "UNIQUE" in str(err).upper():
+            raise HTTPException(status_code=409, detail={"error": "Username already taken"})
+        raise
 
     updated = db.get("SELECT id, name, username, email, avatar, bio, phone, verified, identity_verified, rating, review_count, location_lat, location_lng, location_address, created_at FROM users WHERE id = ?", (user["id"],))
     return {"user": updated}
@@ -390,6 +464,7 @@ def forgot_password(body: dict = Body(...)):
     user = db.get("SELECT id FROM users WHERE email = ?", (email,))
     if user:
         token = str(uuid.uuid4())
+        db.run("UPDATE password_resets SET used = 1 WHERE email = ? AND used = 0", (email,))
         db.run(
             "INSERT INTO password_resets (id, email, token, expires_at) VALUES (?, ?, ?, ?)",
             (str(uuid.uuid4()), email, token, _iso(timedelta(hours=1))),
@@ -413,18 +488,28 @@ def reset_password(body: dict = Body(...)):
     if not new_password or len(new_password) < 6:
         raise_validation(["password: Password must be at least 6 characters"])
 
-    reset = db.get(
-        'SELECT * FROM password_resets WHERE token = ? AND used = 0 AND expires_at > datetime("now")',
-        (token,),
-    )
-    if not reset:
-        raise HTTPException(status_code=400, detail={"error": "Invalid or expired reset token"})
-
-    db.run('UPDATE users SET password = ?, token_version = COALESCE(token_version, 0) + 1, updated_at = datetime("now") WHERE email = ?', (security.hash_password(new_password), reset["email"]))
-    db.run("UPDATE password_resets SET used = 1 WHERE id = ?", (reset["id"],))
-    target = db.get("SELECT id FROM users WHERE email = ?", (reset["email"],))
-    if target:
-        db.run("UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?", (target["id"],))
+    with db.transaction():
+        reset = db.get(
+            'SELECT * FROM password_resets WHERE token = ? AND used = 0 AND expires_at > datetime("now")',
+            (token,),
+        )
+        if not reset:
+            raise HTTPException(status_code=400, detail={"error": "Invalid or expired reset token"})
+        claimed = db.run(
+            'UPDATE password_resets SET used = 1 WHERE id = ? AND used = 0 AND expires_at > datetime("now")',
+            (reset["id"],),
+        )
+        if not claimed.get("changes"):
+            raise HTTPException(status_code=400, detail={"error": "Invalid or expired reset token"})
+        updated = db.run(
+            'UPDATE users SET password = ?, token_version = COALESCE(token_version, 0) + 1, updated_at = datetime("now") WHERE email = ?',
+            (security.hash_password(new_password), reset["email"]),
+        )
+        if not updated.get("changes"):
+            raise HTTPException(status_code=400, detail={"error": "Invalid or expired reset token"})
+        target = db.get("SELECT id FROM users WHERE email = ?", (reset["email"],))
+        if target:
+            db.run("UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?", (target["id"],))
     return {"message": "Password reset successfully"}
 
 
@@ -434,15 +519,20 @@ def verify_email(body: dict = Body(...)):
     if not token:
         raise HTTPException(status_code=400, detail={"error": "Token required"})
 
-    verification = db.get(
-        'SELECT * FROM email_verifications WHERE token = ? AND used = 0 AND expires_at > datetime("now")',
-        (token,),
-    )
-    if not verification:
-        raise HTTPException(status_code=400, detail={"error": "Invalid or expired verification token"})
-
-    db.run("UPDATE users SET verified = 1 WHERE id = ?", (verification["user_id"],))
-    db.run("UPDATE email_verifications SET used = 1 WHERE id = ?", (verification["id"],))
+    with db.transaction():
+        verification = db.get(
+            'SELECT * FROM email_verifications WHERE token = ? AND used = 0 AND expires_at > datetime("now")',
+            (token,),
+        )
+        if not verification:
+            raise HTTPException(status_code=400, detail={"error": "Invalid or expired verification token"})
+        claimed = db.run(
+            'UPDATE email_verifications SET used = 1 WHERE id = ? AND used = 0 AND expires_at > datetime("now")',
+            (verification["id"],),
+        )
+        if not claimed.get("changes"):
+            raise HTTPException(status_code=400, detail={"error": "Invalid or expired verification token"})
+        db.run("UPDATE users SET verified = 1 WHERE id = ?", (verification["user_id"],))
     return {"message": "Email verified successfully"}
 
 
@@ -457,59 +547,81 @@ def delete_me(user: dict = Depends(require_user), body: dict = Body(...)):
         raise HTTPException(status_code=401, detail={"error": "Invalid password"})
 
     user_id = user["id"]
-    db.run("DELETE FROM refresh_tokens WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM notifications WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM favorites WHERE user_id = ? OR item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id, user_id))
-    db.run("DELETE FROM follows WHERE follower_id = ? OR following_id = ?", (user_id, user_id))
-    db.run("DELETE FROM blocked_users WHERE blocker_id = ? OR blocked_id = ?", (user_id, user_id))
-    db.run("DELETE FROM carts WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM saved_searches WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM saved_search_alerts WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM addresses WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM offers WHERE buyer_id = ? OR seller_id = ?", (user_id, user_id))
-    db.run("DELETE FROM bids WHERE bidder_id = ?", (user_id,))
-    db.run("DELETE FROM message_attachments WHERE sender_id = ?", (user_id,))
-    db.run("DELETE FROM messages WHERE sender_id = ? OR conversation_id IN (SELECT id FROM conversations WHERE buyer_id = ? OR seller_id = ?)", (user_id, user_id, user_id))
-    db.run("DELETE FROM conversation_settings WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM call_logs WHERE caller_id = ? OR callee_id = ?", (user_id, user_id))
-    db.run("DELETE FROM conversations WHERE buyer_id = ? OR seller_id = ?", (user_id, user_id))
-    db.run("DELETE FROM item_images WHERE item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id,))
-    db.run("DELETE FROM item_variants WHERE item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id,))
-    db.run("DELETE FROM item_variant_options WHERE item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id,))
-    db.run("DELETE FROM listing_attributes WHERE item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id,))
-    db.run("DELETE FROM reports WHERE reporter_id = ? OR item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id, user_id))
-    db.run("DELETE FROM items WHERE seller_id = ?", (user_id,))
-    db.run("DELETE FROM reviews WHERE reviewer_id = ? OR reviewee_id = ?", (user_id, user_id))
-    db.run("DELETE FROM payment_methods WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM templates WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM user_settings WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM user_reports WHERE reported_user_id = ? OR reporter_id = ?", (user_id, user_id))
-    db.run("DELETE FROM disputes WHERE opened_by = ? OR transaction_id IN (SELECT id FROM transactions WHERE buyer_id = ? OR seller_id = ?)", (user_id, user_id, user_id))
-    db.run("DELETE FROM returns WHERE buyer_id = ? OR seller_id = ?", (user_id, user_id))
-    db.run("DELETE FROM payouts WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM wallets WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM subscriptions WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM gift_card_designs WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM gift_card_purchases WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM gift_cards WHERE redeemed_by = ? OR issued_by = ? OR sold_to = ?", (user_id, user_id, user_id))
-    db.run("DELETE FROM referrals WHERE referrer_id = ? OR referred_id = ?", (user_id, user_id))
-    db.run("DELETE FROM verification_requests WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM strikes WHERE user_id = ? OR issued_by = ?", (user_id, user_id))
-    db.run("DELETE FROM appeals WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM support_messages WHERE sender_id = ?", (user_id,))
-    db.run("DELETE FROM support_tickets WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM webauthn_credentials WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM webauthn_challenges WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM phone_otp_codes WHERE phone IN (SELECT phone FROM users WHERE id = ?)", (user_id,))
-    db.run("DELETE FROM payment_events WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM order_events WHERE actor_id = ?", (user_id,))
-    db.run("DELETE FROM shipments WHERE seller_id = ? OR order_id IN (SELECT id FROM orders WHERE buyer_id = ?)", (user_id, user_id))
-    db.run("DELETE FROM order_items WHERE seller_id = ? OR order_id IN (SELECT id FROM orders WHERE buyer_id = ?)", (user_id, user_id))
-    db.run("DELETE FROM orders WHERE buyer_id = ?", (user_id,))
-    db.run("DELETE FROM transactions WHERE buyer_id = ? OR seller_id = ?", (user_id, user_id))
-    db.run("DELETE FROM email_verifications WHERE user_id = ?", (user_id,))
-    db.run("DELETE FROM password_resets WHERE email = ?", (user.get("email", ""),))
-    db.run("DELETE FROM users WHERE id = ?", (user_id,))
+    wallet = db.get("SELECT available_cents, pending_cents, credit_cents FROM wallets WHERE user_id = ?", (user_id,))
+    if wallet and any(int(wallet.get(k) or 0) > 0 for k in ("available_cents", "pending_cents", "credit_cents")):
+        raise HTTPException(status_code=400, detail={"error": "Withdraw or use remaining wallet/store credit before deleting your account"})
+    pending_txn = db.get(
+        """
+        SELECT id FROM transactions
+        WHERE (buyer_id = ? OR seller_id = ?)
+          AND status IN ('pending', 'awaiting_payment', 'paid', 'shipped', 'delivered', 'disputed')
+        LIMIT 1
+        """,
+        (user_id, user_id),
+    )
+    if pending_txn:
+        raise HTTPException(status_code=400, detail={"error": "Resolve pending orders/transactions before deleting your account"})
+    open_dispute = db.get(
+        "SELECT id FROM disputes WHERE (opened_by = ? OR against_user_id = ?) AND status NOT IN ('resolved','closed','rejected') LIMIT 1",
+        (user_id, user_id),
+    )
+    if open_dispute:
+        raise HTTPException(status_code=400, detail={"error": "Resolve open disputes before deleting your account"})
+
+    with db.transaction():
+        db.run("DELETE FROM refresh_tokens WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM notifications WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM favorites WHERE user_id = ? OR item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id, user_id))
+        db.run("DELETE FROM follows WHERE follower_id = ? OR following_id = ?", (user_id, user_id))
+        db.run("DELETE FROM blocked_users WHERE blocker_id = ? OR blocked_id = ?", (user_id, user_id))
+        db.run("DELETE FROM carts WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM saved_searches WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM saved_search_alerts WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM addresses WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM offers WHERE buyer_id = ? OR seller_id = ?", (user_id, user_id))
+        db.run("DELETE FROM bids WHERE bidder_id = ?", (user_id,))
+        db.run("DELETE FROM message_attachments WHERE sender_id = ?", (user_id,))
+        db.run("DELETE FROM messages WHERE sender_id = ? OR conversation_id IN (SELECT id FROM conversations WHERE buyer_id = ? OR seller_id = ?)", (user_id, user_id, user_id))
+        db.run("DELETE FROM conversation_settings WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM call_logs WHERE caller_id = ? OR callee_id = ?", (user_id, user_id))
+        db.run("DELETE FROM conversations WHERE buyer_id = ? OR seller_id = ?", (user_id, user_id))
+        db.run("DELETE FROM item_images WHERE item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id,))
+        db.run("DELETE FROM item_variants WHERE item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id,))
+        db.run("DELETE FROM item_variant_options WHERE item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id,))
+        db.run("DELETE FROM listing_attributes WHERE item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id,))
+        db.run("DELETE FROM reports WHERE reporter_id = ? OR item_id IN (SELECT id FROM items WHERE seller_id = ?)", (user_id, user_id))
+        db.run("DELETE FROM items WHERE seller_id = ?", (user_id,))
+        db.run("DELETE FROM reviews WHERE reviewer_id = ? OR reviewee_id = ?", (user_id, user_id))
+        db.run("DELETE FROM payment_methods WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM templates WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM user_settings WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM user_reports WHERE reported_user_id = ? OR reporter_id = ?", (user_id, user_id))
+        db.run("DELETE FROM disputes WHERE opened_by = ? OR transaction_id IN (SELECT id FROM transactions WHERE buyer_id = ? OR seller_id = ?)", (user_id, user_id, user_id))
+        db.run("DELETE FROM returns WHERE buyer_id = ? OR seller_id = ?", (user_id, user_id))
+        db.run("DELETE FROM payouts WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM wallets WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM subscriptions WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM gift_card_designs WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM gift_card_purchases WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM gift_cards WHERE redeemed_by = ? OR issued_by = ? OR sold_to = ?", (user_id, user_id, user_id))
+        db.run("DELETE FROM referrals WHERE referrer_id = ? OR referred_id = ?", (user_id, user_id))
+        db.run("DELETE FROM verification_requests WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM strikes WHERE user_id = ? OR issued_by = ?", (user_id, user_id))
+        db.run("DELETE FROM appeals WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM support_messages WHERE sender_id = ?", (user_id,))
+        db.run("DELETE FROM support_tickets WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM webauthn_credentials WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM webauthn_challenges WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM phone_otp_codes WHERE phone IN (SELECT phone FROM users WHERE id = ?)", (user_id,))
+        db.run("DELETE FROM payment_events WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM order_events WHERE actor_id = ?", (user_id,))
+        db.run("DELETE FROM shipments WHERE seller_id = ? OR order_id IN (SELECT id FROM orders WHERE buyer_id = ?)", (user_id, user_id))
+        db.run("DELETE FROM order_items WHERE seller_id = ? OR order_id IN (SELECT id FROM orders WHERE buyer_id = ?)", (user_id, user_id))
+        db.run("DELETE FROM orders WHERE buyer_id = ?", (user_id,))
+        db.run("DELETE FROM transactions WHERE buyer_id = ? OR seller_id = ?", (user_id, user_id))
+        db.run("DELETE FROM email_verifications WHERE user_id = ?", (user_id,))
+        db.run("DELETE FROM password_resets WHERE email = ?", (user.get("email", ""),))
+        db.run("DELETE FROM users WHERE id = ?", (user_id,))
 
     return {"success": True, "message": "Account permanently deleted"}
 
@@ -523,7 +635,15 @@ def resend_verification(user: dict = Depends(require_user)):
     if not config.EMAIL_CONFIGURED and not _dev_mode():
         raise HTTPException(status_code=503, detail={"error": "Verification email is not configured"})
 
+    recent = db.get(
+        "SELECT id FROM email_verifications WHERE user_id = ? AND used = 0 AND created_at > datetime('now', '-60 seconds')",
+        (row["id"],),
+    )
+    if recent:
+        raise HTTPException(status_code=429, detail={"error": "Please wait before requesting another verification email"})
+
     token = str(uuid.uuid4())
+    db.run("UPDATE email_verifications SET used = 1 WHERE user_id = ? AND used = 0", (row["id"],))
     db.run(
         "INSERT INTO email_verifications (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
         (str(uuid.uuid4()), row["id"], token, _iso(timedelta(days=1))),

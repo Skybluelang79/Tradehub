@@ -73,6 +73,9 @@ def _checkout_fingerprint(endpoint, user_id, body):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+CHECKOUT_IDEMPOTENCY_STALE_SECONDS = 120
+
+
 def begin_checkout_idempotency(key, user_id, endpoint, body):
     key = str(key or "").strip()
     if not key:
@@ -105,6 +108,39 @@ def begin_checkout_idempotency(key, user_id, endpoint, body):
         )
     if existing["status"] == "completed" and existing["response_json"]:
         raise IdempotentReplay(json.loads(existing["response_json"]))
+    if existing["status"] == "in_progress":
+        stale = db.run(
+            "DELETE FROM checkout_idempotency WHERE user_id = ? AND key = ? AND status = 'in_progress' "
+            "AND created_at <= datetime('now', ?)",
+            (user_id, key, f"-{CHECKOUT_IDEMPOTENCY_STALE_SECONDS} seconds"),
+        )
+        if stale.get("changes"):
+            claimed = db.run(
+                "INSERT OR IGNORE INTO checkout_idempotency "
+                "(user_id, key, endpoint, request_hash, status) VALUES (?, ?, ?, ?, 'in_progress')",
+                (user_id, key, endpoint, fingerprint),
+            )
+            if claimed.get("changes"):
+                return CheckoutIdempotency(key, fingerprint).bind_user(user_id)
+            existing = db.get(
+                "SELECT * FROM checkout_idempotency WHERE user_id = ? AND key = ?",
+                (user_id, key),
+            )
+            if existing and existing["status"] == "completed" and existing["response_json"]:
+                raise IdempotentReplay(json.loads(existing["response_json"]))
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "Checkout with this idempotency key is already in progress"},
+        )
+    # Unknown/failed status: allow a clean retry.
+    db.run("DELETE FROM checkout_idempotency WHERE user_id = ? AND key = ?", (user_id, key))
+    claimed = db.run(
+        "INSERT OR IGNORE INTO checkout_idempotency "
+        "(user_id, key, endpoint, request_hash, status) VALUES (?, ?, ?, ?, 'in_progress')",
+        (user_id, key, endpoint, fingerprint),
+    )
+    if claimed.get("changes"):
+        return CheckoutIdempotency(key, fingerprint).bind_user(user_id)
     raise HTTPException(
         status_code=409,
         detail={"error": "Checkout with this idempotency key is already in progress"},
@@ -1471,27 +1507,34 @@ def _create_intent(user: dict, body: dict, idempotency_key: str | None = None):
             except PaystackError as err:
                 raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
             ensure_charge_succeeded(charge)
-            with db.transaction():
-                apply_credit(user["id"], b["gift_card"], b["credit_cents"])
-                insert_transaction(
-                    txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
-                    buyer_id=user["id"], seller_id=b["item"]["seller_id"], method="saved_card", status="pending",
-                    paystack_ref=txn_id, payment_method_id=saved_method["id"], promo_code=b["promo_code_used"],
-                    discount_amount=b["promo_discount"], original_amount=b["base_amount"],
-                    credit_cents=b["credit_cents"], provider_ref=None,
-                    variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
-                    quantity=b["quantity"], **common_fee, **risk,
-                )
-                order_id = attach_checkout_order(
-                    buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
-                    method="saved_card", status="processing", currency=b["currency"],
-                    total_cents=b["amount_cents"], payment_reference=txn_id,
-                    shipping_address_id=body.get("shippingAddressId"),
-                    shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
-                    fulfillment_method=b["fulfillment_method"],
-                    shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
-                    tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
-                )
+            try:
+                with db.transaction():
+                    apply_credit(user["id"], b["gift_card"], b["credit_cents"])
+                    insert_transaction(
+                        txn_id=txn_id, item=b["item"], amount=b["amount"], currency=b["currency"],
+                        buyer_id=user["id"], seller_id=b["item"]["seller_id"], method="saved_card", status="pending",
+                        paystack_ref=txn_id, payment_method_id=saved_method["id"], promo_code=b["promo_code_used"],
+                        discount_amount=b["promo_discount"], original_amount=b["base_amount"],
+                        credit_cents=b["credit_cents"], provider_ref=None,
+                        variant_option_id=b["variant_option_id"] or "", variant_label_value=b["variant_label"],
+                        quantity=b["quantity"], **common_fee, **risk,
+                    )
+                    order_id = attach_checkout_order(
+                        buyer_id=user["id"], lines=[direct_order_line(b)], txn_ids=[txn_id],
+                        method="saved_card", status="processing", currency=b["currency"],
+                        total_cents=b["amount_cents"], payment_reference=txn_id,
+                        shipping_address_id=body.get("shippingAddressId"),
+                        shipping_cents=b["shipping_cents"], tax_cents=b["tax_cents"],
+                        fulfillment_method=b["fulfillment_method"],
+                        shipping_breakdown=b["shipping_breakdown"], tax_breakdown=b["tax_breakdown"],
+                        tax_label=b["tax_label"], tax_rate=b["tax_rate"], **order_fee,
+                    )
+            except Exception:
+                try:
+                    paystack.refund(txn_id, amount_minor=to_minor_units(b["charge_cents"] / 100, b["currency"]), currency=b["currency"])
+                except Exception:
+                    logger.exception("Auto-refund failed after DB error for charged saved-card checkout %s", txn_id)
+                raise
             notify(user["id"], "payment", "Payment Received",
                    f"Payment of {b['amount']} {b['currency']} for \"{b['item']['title']}\" was received and is held in escrow.")
             return {
@@ -2122,18 +2165,25 @@ def _cart_checkout(user: dict, body: dict, idempotency_key: str | None = None):
             except PaystackError as err:
                 raise HTTPException(status_code=err.status or 500, detail={"error": str(err)})
             ensure_charge_succeeded(charge)
-            with db.transaction():
-                apply_credit(user["id"], gift_card, credit_cents)
-                for i, l in enumerate(allocated):
-                    insert_cart_line(l, i, txn_ids, "saved_card", "pending", paystack_ref, saved_method["id"],
-                                     promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
-                order_id = attach_checkout_order(
-                    buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
-                    method="saved_card", status="processing", currency=currency,
-                    total_cents=total_cents, payment_reference=paystack_ref or txn_ids[0],
-                    shipping_address_id=shipping_address_id, **order_args, **order_fee,
-                )
-                db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
+            try:
+                with db.transaction():
+                    apply_credit(user["id"], gift_card, credit_cents)
+                    for i, l in enumerate(allocated):
+                        insert_cart_line(l, i, txn_ids, "saved_card", "pending", paystack_ref, saved_method["id"],
+                                         promo_code_used, currency, user["id"], fee_rate=get_fee_rate_for_seller(l["item"]["seller_id"], l["item"]), risk=risk)
+                    order_id = attach_checkout_order(
+                        buyer_id=user["id"], lines=allocated, txn_ids=txn_ids,
+                        method="saved_card", status="processing", currency=currency,
+                        total_cents=total_cents, payment_reference=paystack_ref or txn_ids[0],
+                        shipping_address_id=shipping_address_id, **order_args, **order_fee,
+                    )
+                    db.run("DELETE FROM carts WHERE user_id = ?", (user["id"],))
+            except Exception:
+                try:
+                    paystack.refund(paystack_ref, amount_minor=to_minor_units(charge_cents / 100, currency), currency=currency)
+                except Exception:
+                    logger.exception("Auto-refund failed after DB error for charged cart checkout %s", paystack_ref)
+                raise
             for l in allocated:
                 notify(user["id"], "payment", "Payment Received",
                        f"Payment for \"{l['item']['title']}\" was received and is held in escrow.")
@@ -2558,29 +2608,32 @@ def refund_txn(txn, opts=None):
     currency = txn.get("currency") or DEFAULT_CURRENCY
     gateway_cents = 0
 
+    if not opts.get("skip_gateway") and txn.get("paystack_reference") \
+            and not str(txn["paystack_reference"]).startswith("demo_") and is_paystack_configured():
+        gateway_cents = refund_gateway_cents(txn)
+        amount_minor = to_minor_units(gateway_cents / 100, currency)
+        if amount_minor > 0:
+            try:
+                paystack.refund(
+                    txn["paystack_reference"],
+                    amount_minor=amount_minor,
+                    currency=currency,
+                )
+            except Exception as err:
+                logger.error("Paystack refund failed for %s: %s", txn["id"], err)
+                log_payment_event(txn["id"], txn["buyer_id"], "refund_gateway_error", str(err), "error")
+                raise
+
     with db.transaction():
+        fresh = db.get("SELECT status FROM transactions WHERE id = ?", (txn["id"],))
+        if not fresh or fresh["status"] == "refunded":
+            return False
         claim = db.run(
             "UPDATE transactions SET status = 'refunded' WHERE id = ? AND status != 'refunded'",
             (txn["id"],),
         )
         if not claim.get("changes"):
             return False
-
-        if not opts.get("skip_gateway") and txn.get("paystack_reference") \
-                and not str(txn["paystack_reference"]).startswith("demo_") and is_paystack_configured():
-            gateway_cents = refund_gateway_cents(txn)
-            amount_minor = to_minor_units(gateway_cents / 100, currency)
-            if amount_minor > 0:
-                try:
-                    paystack.refund(
-                        txn["paystack_reference"],
-                        amount_minor=amount_minor,
-                        currency=currency,
-                    )
-                except Exception as err:
-                    logger.error("Paystack refund failed for %s: %s", txn["id"], err)
-                    log_payment_event(txn["id"], txn["buyer_id"], "refund_gateway_error", str(err), "error")
-                    raise
 
         if credit_cents > 0:
             restore_credit(txn["buyer_id"], credit_cents)
@@ -2614,11 +2667,10 @@ def refund_txn(txn, opts=None):
             db.run("UPDATE items SET status = 'active' WHERE id = ?", (txn["item_id"],))
         log_payment_event(
             txn["id"], txn["buyer_id"], "refund_completed", "Transaction refunded", "info",
-            {"reason": opts.get("reason") or opts.get("resolution") or ""},
+            {"creditCents": credit_cents, "gatewayCents": gateway_cents, "reason": opts.get("reason", "")},
         )
-        if txn.get("order_id"):
-            orders_service.sync_order_payment_state(txn["order_id"])
-        return True
+
+    return True
 
 
 def settle_awaiting_transactions(txns):
