@@ -9,9 +9,10 @@ import validate, {
   changePasswordSchema, forgotPasswordSchema, resetPasswordSchema,
 } from '../src/validation.js';
 import { authLimiter, writeLimiter } from '../src/rateLimiter.js';
-import { requiredSecret, requiredEnv } from '../src/env.js';
+import { requiredSecret } from '../src/env.js';
 import { sendVerificationEmail, sendPasswordResetEmail, isEmailConfigured } from '../src/email.js';
 import logger from '../src/logger.js';
+import { verifyFirebaseIdToken } from '../src/firebase.js';
 import { applyReferral } from './referrals.js';
 import {
   generateSecret, verifyTotp, otpauthUrl, generateBackupCodes, consumeBackupCode,
@@ -357,17 +358,34 @@ router.put('/store', authenticateToken, writeLimiter, validate(storeProfileSchem
   }
 });
 
+const FIREBASE_PROVIDERS = new Set(['google', 'facebook', 'apple', 'github', 'x', 'microsoft', 'firebase']);
+
 router.post('/social', authLimiter, async (req, res) => {
   try {
-    const { provider, token } = req.body || {};
+    const { provider, token, via } = req.body || {};
     if (!token) return res.status(400).json({ error: 'Token required' });
-    if (!['google', 'facebook'].includes(provider)) {
-      return res.status(400).json({ error: 'Unsupported provider' });
-    }
 
     let profile;
-    if (provider === 'google') {
-      const clientId = requiredEnv('GOOGLE_CLIENT_ID', '');
+    if (String(via || '').toLowerCase() === 'firebase') {
+      if (!FIREBASE_PROVIDERS.has(provider)) {
+        return res.status(400).json({ error: 'Unsupported provider' });
+      }
+      const projectId = process.env.FIREBASE_PROJECT_ID || 'tradehub-2fd47';
+      const decoded = await verifyFirebaseIdToken(token, projectId);
+      if (!decoded) return res.status(401).json({ error: 'Invalid Firebase token' });
+      const email = String(decoded.email || '').toLowerCase();
+      if (!email) return res.status(401).json({ error: 'Firebase account has no email' });
+      if (decoded.email_verified === false) {
+        return res.status(403).json({ error: 'Your email is not verified with the social provider' });
+      }
+      profile = {
+        email,
+        name: decoded.name || email.split('@')[0],
+        avatar: decoded.picture || '',
+        verified: 1,
+      };
+    } else if (provider === 'google') {
+      const clientId = process.env.GOOGLE_CLIENT_ID || '';
       if (!clientId) return res.status(503).json({ error: 'Google login is not configured' });
       const r = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(token)}`);
       if (!r.ok) return res.status(401).json({ error: 'Invalid Google token' });
@@ -386,9 +404,9 @@ router.post('/social', authLimiter, async (req, res) => {
         avatar: data.picture || '',
         verified: data.email_verified ? 1 : 0,
       };
-    } else {
-      const appId = requiredEnv('FACEBOOK_APP_ID', '');
-      const appSecret = requiredEnv('FACEBOOK_APP_SECRET', '');
+    } else if (provider === 'facebook') {
+      const appId = process.env.FACEBOOK_APP_ID || '';
+      const appSecret = process.env.FACEBOOK_APP_SECRET || '';
       if (!appId || !appSecret) return res.status(503).json({ error: 'Facebook login is not configured' });
       const r = await fetch(
         `https://graph.facebook.com/debug_token?input_token=${encodeURIComponent(token)}&access_token=${appId}|${appSecret}`

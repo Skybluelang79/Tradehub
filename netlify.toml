@@ -8,6 +8,12 @@
   NODE_ENV = "production"
   VITE_BASE = "/"
   VITE_DISABLE_SOCKET = "true"
+  VITE_FIREBASE_API_KEY = "AIzaSyAHr0eJPY8Xi9E6ycKSsMd-GJQXS_uQ5RM"
+  VITE_FIREBASE_AUTH_DOMAIN = "tradehub-2fd47.firebaseapp.com"
+  VITE_FIREBASE_PROJECT_ID = "tradehub-2fd47"
+  VITE_FIREBASE_STORAGE_BUCKET = "tradehub-2fd47.firebasestorage.app"
+  VITE_FIREBASE_MESSAGING_SENDER_ID = "902166977065"
+  VITE_FIREBASE_APP_ID = "1:902166977065:web:74a378e5a980196b2d5a38"
 
 [functions]
   node_bundler = "esbuild"

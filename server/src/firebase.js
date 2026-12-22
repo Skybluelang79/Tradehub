@@ -1,7 +1,10 @@
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 
 let app = null;
 let pushTokenCache = { value: null, expiresAt: 0, clientEmail: null };
+let firebaseJwksCache = { keys: [], expiresAt: 0 };
+const FIREBASE_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 
 async function getFirebaseAdmin() {
   if (app) return app;
@@ -48,6 +51,42 @@ export async function verifyFirebaseToken(idToken) {
     const decodedToken = await firebaseApp.auth().verifyIdToken(idToken);
     return decodedToken;
   } catch (err) {
+    return null;
+  }
+}
+
+async function getFirebasePublicKeys() {
+  if (firebaseJwksCache.keys.length && firebaseJwksCache.expiresAt > Date.now()) {
+    return firebaseJwksCache.keys;
+  }
+  const res = await fetch(FIREBASE_JWKS_URL);
+  if (!res.ok) throw new Error(`Firebase JWKS fetch failed: ${res.status}`);
+  const payload = await res.json();
+  const keys = Array.isArray(payload.keys) ? payload.keys : [];
+  if (!keys.length) throw new Error('Firebase JWKS is empty');
+  const maxAge = Number(/max-age=(\d+)/.exec(res.headers.get('cache-control') || '')?.[1] || 3600);
+  firebaseJwksCache = {
+    keys,
+    expiresAt: Date.now() + Math.min(Math.max(maxAge, 60), 86400) * 1000,
+  };
+  return keys;
+}
+
+export async function verifyFirebaseIdToken(idToken, projectId) {
+  if (!projectId || typeof idToken !== 'string') return null;
+  try {
+    const decoded = jwt.decode(idToken, { complete: true });
+    if (!decoded || decoded.header?.alg !== 'RS256' || !decoded.header?.kid) return null;
+    const keys = await getFirebasePublicKeys();
+    const jwk = keys.find((key) => key.kid === decoded.header.kid && key.kty === 'RSA');
+    if (!jwk) return null;
+    const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+    return jwt.verify(idToken, publicKey, {
+      algorithms: ['RS256'],
+      audience: projectId,
+      issuer: `https://securetoken.google.com/${projectId}`,
+    });
+  } catch {
     return null;
   }
 }
