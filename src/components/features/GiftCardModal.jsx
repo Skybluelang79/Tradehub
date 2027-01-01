@@ -51,6 +51,9 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
   const [amount, setAmount] = useState('20');
   const [currency, setCurrency] = useState(preferredCurrency);
   const [quote, setQuote] = useState(null);
+  const [quoteLoading, setQuoteLoading] = useState(false);
+  const [quoteError, setQuoteError] = useState('');
+  const [quoteNonce, setQuoteNonce] = useState(0);
   const [buying, setBuying] = useState(false);
   const [success, setSuccess] = useState(null);
 
@@ -82,24 +85,39 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
   }, [isOpen]);
 
   useEffect(() => {
-    if (!isOpen || !selected?.sellable || !PRESETS.includes(Number(amount))) return;
+    if (!isOpen || !selected?.sellable || !PRESETS.includes(Number(amount))) {
+      setQuote(null);
+      setQuoteError('');
+      setQuoteLoading(false);
+      return;
+    }
     let cancelled = false;
+    setQuoteLoading(true);
+    setQuoteError('');
     api.payments.giftCardQuote({ amountCents: Math.round(Number(amount) * 100), currency })
       .then((r) => {
         if (!cancelled) setQuote(r);
       })
-      .catch(() => {
-        if (!cancelled) setQuote(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setQuote(null);
+          setQuoteError(err?.message || 'Could not load quote. Please try again.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setQuoteLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [isOpen, selected, amount, currency]);
+  }, [isOpen, selected, amount, currency, quoteNonce]);
 
   const handleClose = () => {
     setSelected(null);
     setSuccess(null);
     setQuote(null);
+    setQuoteError('');
+    setQuoteLoading(false);
     setBuying(false);
     setAmount('20');
     onClose();
@@ -109,6 +127,8 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
     setSelected(brand);
     setSuccess(null);
     setQuote(null);
+    setQuoteError('');
+    setQuoteLoading(false);
     setAmount('20');
   };
 
@@ -256,13 +276,19 @@ export default function GiftCardModal({ isOpen, onClose, onPurchased }) {
                   )}
                 </div>
               )}
+              {quoteError && (
+                <p className="gcm-state gcm-state-error" style={{ padding: 0 }}>
+                  {quoteError}{' '}
+                  <button type="button" className="gcm-back" style={{ margin: 0, padding: 0 }} onClick={() => setQuoteNonce((n) => n + 1)}>Retry</button>
+                </p>
+              )}
               <button
                 type="button"
                 className="btn-primary gcm-buy-btn"
-                disabled={buying || !quote}
+                disabled={buying || !quote || quoteLoading}
                 onClick={handleBuy}
               >
-                {buying ? 'Processing...' : quote ? `Buy for ${formatMoney(quote.chargeAmountMinor / 100, quote.currency)}` : 'Loading quote...'}
+                {buying ? 'Processing...' : quote ? `Buy for ${formatMoney(quote.chargeAmountMinor / 100, quote.currency)}` : quoteLoading ? 'Loading quote...' : 'Quote unavailable'}
               </button>
             </div>
           ) : (
