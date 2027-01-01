@@ -5,7 +5,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi import Body
 
-from .. import config, db, kyc_providers
+from .. import config, db, kyc_providers, storage
 from ..deps import require_user
 from ..datetime_util import utc_now
 from ..verification import service
@@ -78,9 +78,9 @@ def submit_verification(user: dict = Depends(require_user), body: dict = Body(..
         raise HTTPException(status_code=400, detail={"error": "ID number is required"})
     if len(str(id_number).strip()) > 100:
         raise HTTPException(status_code=400, detail={"error": "ID number too long (max 100 characters)"})
-    if not str(id_image_url or "").startswith("/uploads/"):
+    if not storage.is_owned_url(id_image_url):
         raise HTTPException(status_code=400, detail={"error": "Please upload a photo of your identification document"})
-    if selfie_url and not str(selfie_url).startswith("/uploads/"):
+    if selfie_url and not storage.is_owned_url(selfie_url):
         raise HTTPException(status_code=400, detail={"error": "Invalid selfie upload"})
 
     user_row = db.get("SELECT identity_verified FROM users WHERE id = ?", (user["id"],))

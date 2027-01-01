@@ -1,4 +1,4 @@
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 
 from . import db, security
 
@@ -9,17 +9,28 @@ USER_SELECT = (
 )
 
 
-def bearer_token(authorization: str | None = Header(default=None)) -> str:
-    if not authorization:
-        raise HTTPException(status_code=401, detail={"error": "Access token required"})
-    parts = authorization.split(" ")
-    if len(parts) != 2 or not parts[1]:
-        raise HTTPException(status_code=401, detail={"error": "Access token required"})
-    try:
-        security.decode_token(parts[1])
-    except Exception:
-        raise HTTPException(status_code=403, detail={"error": "Invalid or expired token"})
-    return parts[1]
+def _extract_token(request: Request, authorization: str | None) -> str:
+    if authorization:
+        parts = authorization.split(" ")
+        if len(parts) == 2 and parts[1]:
+            token = parts[1]
+            try:
+                security.decode_token(token)
+            except Exception:
+                raise HTTPException(status_code=403, detail={"error": "Invalid or expired token"})
+            return token
+    cookie_token = request.cookies.get(security.ACCESS_COOKIE)
+    if cookie_token:
+        try:
+            security.decode_token(cookie_token)
+        except Exception:
+            raise HTTPException(status_code=401, detail={"error": "Invalid or expired token"})
+        return cookie_token
+    raise HTTPException(status_code=401, detail={"error": "Access token required"})
+
+
+def bearer_token(request: Request, authorization: str | None = Header(default=None)) -> str:
+    return _extract_token(request, authorization)
 
 
 def current_user(token: str) -> dict:
@@ -46,17 +57,21 @@ def require_admin(user: dict = Depends(require_user)) -> dict:
     return user
 
 
-def optional_user(authorization: str | None = Header(default=None)) -> dict | None:
-    if not authorization:
-        return None
-    parts = authorization.split(" ")
-    if len(parts) != 2 or not parts[1]:
+def optional_user(request: Request, authorization: str | None = Header(default=None)) -> dict | None:
+    token = None
+    if authorization:
+        parts = authorization.split(" ")
+        if len(parts) == 2 and parts[1]:
+            token = parts[1]
+    if not token:
+        token = request.cookies.get(security.ACCESS_COOKIE)
+    if not token:
         return None
     try:
-        security.decode_token(parts[1])
+        security.decode_token(token)
     except Exception:
         return None
     try:
-        return current_user(parts[1])
+        return current_user(token)
     except Exception:
         return None

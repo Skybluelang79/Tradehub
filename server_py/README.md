@@ -31,6 +31,27 @@ including:
 
 Run only one backend at a time while they share the file (single-writer).
 
+### Migrations and `DATABASE_URL`
+
+Schema versions are managed with Alembic (`alembic.ini`, `alembic/`). Existing
+databases that predate Alembic can run `alembic upgrade head` directly: the
+baseline (`0001_initial`) is idempotent and stamps `alembic_version`.
+
+```powershell
+python -m alembic upgrade head
+```
+
+Every HTTP request runs inside a scoped database session
+(`db.session_scope()`), giving each request its own connection and transaction
+stack; code outside requests uses per-thread connections. SQLite remains the
+default and is configured via `DB_PATH` (or `DATABASE_URL=sqlite:///...`).
+
+Setting `DATABASE_URL=postgresql://...` selects the Postgres connection adapter
+and `alembic` URL (`postgresql+psycopg://...`). Note: the SQL query surface was
+written for SQLite (FTS5 full-text search, SQLite pragmas/date functions and
+some upsert syntax are not translated), so Postgres deployments require query
+audit/adaptation before production use.
+
 ## Setup
 
 ```powershell

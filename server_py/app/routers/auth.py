@@ -4,7 +4,7 @@ import uuid
 from datetime import timedelta
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 
 from .. import config, db, email as mailer, security, two_factor
 from ..deps import require_user
@@ -84,7 +84,7 @@ def _ensure_username_available(username, *, exclude_user_id=None):
 
 
 @router.post("/signup", status_code=201)
-def signup(body: dict = Body(...)):
+def signup(response: Response, body: dict = Body(...)):
     name = (body.get("name") or "").strip()
     email = (body.get("email") or "").strip().lower()
     password = body.get("password") or ""
@@ -139,18 +139,15 @@ def signup(body: dict = Body(...)):
         (str(uuid.uuid4()), user_id),
     )
 
-    token = security.generate_token(user_id)
-    refresh_token = security.generate_refresh_token(user_id)
     user = db.get(f"SELECT {LOGIN_PROFILE} FROM users WHERE id = ?", (user_id,))
-
-    payload = {"token": token, "refreshToken": refresh_token, "user": user}
+    payload = _session_payload(user, response)
     if _dev_mode():
         payload["devVerifyToken"] = verify_token
     return payload
 
 
 @router.post("/login")
-def login(body: dict = Body(...)):
+def login(response: Response, body: dict = Body(...)):
     email = (body.get("email") or "").strip().lower()
     password = body.get("password") or ""
 
@@ -174,14 +171,15 @@ def login(body: dict = Body(...)):
     gate = two_factor.login_gate(user)
     if gate:
         return gate
-    return _session_payload(user)
+    return _session_payload(user, response)
 
 
-def _session_payload(user):
-    token = security.generate_token(user["id"])
-    refresh_token = security.generate_refresh_token(user["id"])
+def _session_payload(user, response: Response | None = None):
+    tokens = security.issue_session_tokens(user["id"])
+    if response is not None:
+        security.set_auth_cookies(response, tokens["token"], tokens["refreshToken"])
     safe_user = two_factor.strip_secrets(dict(user))
-    return {"token": token, "refreshToken": refresh_token, "user": safe_user}
+    return {"token": tokens["token"], "refreshToken": tokens["refreshToken"], "user": safe_user}
 
 
 def _challenge_user(token, purpose):
@@ -205,16 +203,16 @@ def _challenge_user(token, purpose):
 
 
 @router.post("/2fa/verify-login")
-def verify_two_factor_login(body: dict = Body(...)):
+def verify_two_factor_login(response: Response, body: dict = Body(...)):
     user = _challenge_user(body.get("challengeToken"), two_factor.USER_LOGIN_PURPOSE)
     code = (body.get("code") or "").strip()
     if not user["two_factor_enabled"]:
-        return _session_payload(user)
+        return _session_payload(user, response)
     if not code:
         raise HTTPException(status_code=400, detail={"error": "Enter your authentication code"})
     if not two_factor.consume_code(user, code):
         raise HTTPException(status_code=401, detail={"error": "Invalid authentication code"})
-    return _session_payload(user)
+    return _session_payload(user, response)
 
 
 @router.post("/2fa/request-email")
@@ -241,7 +239,7 @@ def enroll_setup(body: dict = Body(...)):
 
 
 @router.post("/2fa/enroll-confirm")
-def enroll_confirm(body: dict = Body(...)):
+def enroll_confirm(response: Response, body: dict = Body(...)):
     user = _challenge_user(body.get("enrollToken"), two_factor.USER_ENROLL_PURPOSE)
     code = (body.get("code") or "").strip()
     if not code:
@@ -251,7 +249,7 @@ def enroll_confirm(body: dict = Body(...)):
     except ValueError as err:
         raise HTTPException(status_code=401, detail={"error": str(err)})
     user = db.get("SELECT * FROM users WHERE id = ?", (user["id"],))
-    payload = _session_payload(user)
+    payload = _session_payload(user, response)
     payload["backupCodes"] = result["backupCodes"]
     return payload
 
@@ -308,40 +306,25 @@ def two_factor_backup_codes(user: dict = Depends(require_user), body: dict = Bod
 
 
 @router.post("/refresh")
-def refresh(body: dict = Body(...)):
-    refresh_token = body.get("refreshToken")
+def refresh(request: Request, response: Response, body: dict = Body(default={})):
+    refresh_token = (body or {}).get("refreshToken") or request.cookies.get(security.REFRESH_COOKIE)
     if not refresh_token:
         raise HTTPException(status_code=400, detail={"error": "Refresh token required"})
-
-    with db.transaction():
-        stored = db.get(
-            'SELECT rt.id, rt.user_id, u.status FROM refresh_tokens rt '
-            'JOIN users u ON u.id = rt.user_id '
-            'WHERE rt.token = ? AND rt.revoked = 0 AND rt.expires_at > datetime("now")',
-            (refresh_token,),
-        )
-        if not stored:
-            raise HTTPException(status_code=401, detail={"error": "Invalid or expired refresh token"})
-        if stored["status"] == "banned":
-            raise HTTPException(status_code=403, detail={"error": "Your account has been banned"})
-        if stored["status"] == "suspended":
-            raise HTTPException(status_code=403, detail={"error": "Your account has been suspended"})
-        claim = db.run(
-            "UPDATE refresh_tokens SET revoked = 1 WHERE id = ? AND revoked = 0",
-            (stored["id"],),
-        )
-        if not claim.get("changes"):
-            raise HTTPException(status_code=401, detail={"error": "Invalid or expired refresh token"})
-        access_token = security.generate_token(stored["user_id"])
-        new_refresh = security.generate_refresh_token(stored["user_id"])
-    return {"token": access_token, "refreshToken": new_refresh}
+    try:
+        tokens = security.rotate_session_tokens(refresh_token)
+    except ValueError:
+        raise HTTPException(status_code=401, detail={"error": "Invalid or expired refresh token"})
+    except PermissionError as err:
+        raise HTTPException(status_code=403, detail={"error": f"Your account has been {err}"})
+    security.set_auth_cookies(response, tokens["token"], tokens["refreshToken"])
+    return {"token": tokens["token"], "refreshToken": tokens["refreshToken"]}
 
 
 @router.post("/logout")
-def logout(user: dict = Depends(require_user), body: dict = Body(default={})):
-    refresh_token = body.get("refreshToken")
-    if refresh_token:
-        db.run("UPDATE refresh_tokens SET revoked = 1 WHERE token = ?", (refresh_token,))
+def logout(request: Request, response: Response, body: dict = Body(default={})):
+    refresh_token = (body or {}).get("refreshToken") or request.cookies.get(security.REFRESH_COOKIE)
+    security.revoke_refresh_token(refresh_token)
+    security.clear_auth_cookies(response)
     return {"success": True}
 
 

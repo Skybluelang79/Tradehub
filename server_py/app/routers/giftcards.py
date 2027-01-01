@@ -5,7 +5,7 @@ import uuid
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
-from .. import config, db
+from .. import config, db, storage
 from ..currencies import (
     DEFAULT_CURRENCY,
     PAYSTACK_CURRENCIES,
@@ -325,7 +325,7 @@ def submit_design(user: dict = Depends(require_user), body: dict = Body(...)):
 
     if not image_url or not str(image_url).strip():
         raise HTTPException(status_code=400, detail={"error": "Card image required"})
-    if not str(image_url).startswith("/uploads/"):
+    if not storage.is_owned_url(str(image_url)):
         raise HTTPException(status_code=400, detail={"error": "Card image must be an uploaded file"})
     if brand_id and not db.get("SELECT id FROM gift_card_brands WHERE id = ?", (brand_id,)):
         raise HTTPException(status_code=404, detail={"error": "Brand not found"})

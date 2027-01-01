@@ -3,7 +3,7 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import config
+from .. import config, storage
 from . import azure_client, checks
 from .azure_client import analyze_id_document, compare_faces
 from .azure_client import is_document_intelligence_configured, is_face_configured
@@ -48,9 +48,9 @@ def _upload_path(image_url):
 
 def _read_bytes(image_url):
     path = _upload_path(image_url)
-    if path is None:
-        raise FileNotFoundError(f"No local file found for {image_url}")
-    return path.read_bytes()
+    if path is not None:
+        return path.read_bytes()
+    return storage.read_url_bytes(image_url)
 
 
 # Run the full automated verification pipeline for a submitted request.

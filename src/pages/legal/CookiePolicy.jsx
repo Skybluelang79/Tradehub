@@ -61,7 +61,8 @@ function CookiePolicy() {
             as the product develops.
           </p>
           <ul>
-            <li><strong>tradehub_token</strong> &mdash; keeps you signed in (strictly necessary).</li>
+            <li><strong>th_access</strong> and <strong>th_refresh</strong> &mdash; httpOnly session cookies that keep you signed in (strictly necessary).</li>
+            <li><strong>th_csrf</strong> &mdash; protects session-authenticated requests from cross-site request forgery (strictly necessary).</li>
             <li><strong>tradehub_admin_token</strong> &mdash; keeps an administrator signed in to the admin area (strictly necessary for admins).</li>
             <li><strong>tradehub_cookie_consent</strong> &mdash; remembers your cookie choices, including analytics and marketing preferences (strictly necessary).</li>
             <li><strong>tradehub_theme</strong> &mdash; remembers light or dark mode (preferences).</li>

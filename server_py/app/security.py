@@ -1,3 +1,6 @@
+import hashlib
+import hmac
+import secrets
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -7,8 +10,11 @@ import jwt
 
 from . import config, db
 
-ACCESS_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
+ACCESS_TOKEN_TTL_SECONDS = 15 * 60
 REFRESH_TOKEN_TTL = timedelta(days=30)
+ACCESS_COOKIE = "th_access"
+REFRESH_COOKIE = "th_refresh"
+CSRF_COOKIE = "th_csrf"
 
 
 def utc_now_ts():
@@ -52,11 +58,81 @@ def decode_token(token):
     return jwt.decode(token, config.JWT_SECRET, algorithms=["HS256"])
 
 
-def generate_refresh_token(user_id):
-    token = str(uuid.uuid4())
-    expires_at = sql_timestamp(REFRESH_TOKEN_TTL)
-    db.run(
-        "INSERT INTO refresh_tokens (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
-        (str(uuid.uuid4()), user_id, token, expires_at),
+def _hash_refresh_token(token: str) -> str:
+    return hmac.new(config.REFRESH_SECRET.encode("utf-8"), token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _refresh_row(token: str):
+    token_hash = _hash_refresh_token(token)
+    row = db.get(
+        'SELECT * FROM refresh_tokens WHERE token = ? AND revoked = 0 AND expires_at > datetime("now")',
+        (token_hash,),
     )
-    return token
+    if row:
+        return row
+    # Backward compatibility for pre-hash tokens already in the database.
+    return db.get(
+        'SELECT * FROM refresh_tokens WHERE token = ? AND revoked = 0 AND expires_at > datetime("now")',
+        (token,),
+    )
+
+
+def issue_session_tokens(user_id: str, *, rotate_from: str | None = None):
+    access_token = generate_token(user_id)
+    refresh_token = secrets.token_urlsafe(48)
+    refresh_id = str(uuid.uuid4())
+    expires_at = sql_timestamp(REFRESH_TOKEN_TTL)
+    with db.transaction():
+        if rotate_from:
+            claimed = db.run(
+                "UPDATE refresh_tokens SET revoked = 1 WHERE token IN (?, ?) AND revoked = 0",
+                (_hash_refresh_token(rotate_from), rotate_from),
+            )
+            if not claimed.get("changes"):
+                raise ValueError("invalid_refresh")
+        db.run(
+            "INSERT INTO refresh_tokens (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
+            (refresh_id, user_id, _hash_refresh_token(refresh_token), expires_at),
+        )
+    return {"token": access_token, "refreshToken": refresh_token}
+
+
+def rotate_session_tokens(refresh_token: str):
+    row = _refresh_row(refresh_token)
+    if not row:
+        raise ValueError("invalid_refresh")
+    user = db.get("SELECT id, status, token_version FROM users WHERE id = ?", (row["user_id"],))
+    if not user:
+        raise ValueError("invalid_refresh")
+    if user["status"] in ("banned", "suspended"):
+        raise PermissionError(user["status"])
+    tokens = issue_session_tokens(user["id"], rotate_from=refresh_token)
+    tokens["user_id"] = user["id"]
+    return tokens
+
+
+def revoke_refresh_token(refresh_token: str | None):
+    if not refresh_token:
+        return
+    db.run(
+        "UPDATE refresh_tokens SET revoked = 1 WHERE token IN (?, ?)",
+        (_hash_refresh_token(refresh_token), refresh_token),
+    )
+
+
+def generate_refresh_token(user_id):
+    # Legacy helper retained for compatibility; prefer issue_session_tokens().
+    return issue_session_tokens(user_id)["refreshToken"]
+
+
+def set_auth_cookies(response, access_token: str, refresh_token: str):
+    secure = config.IS_PRODUCTION
+    response.set_cookie(ACCESS_COOKIE, access_token, httponly=True, secure=secure, samesite="lax", max_age=ACCESS_TOKEN_TTL_SECONDS, path="/")
+    response.set_cookie(REFRESH_COOKIE, refresh_token, httponly=True, secure=secure, samesite="lax", max_age=int(REFRESH_TOKEN_TTL.total_seconds()), path="/api/auth")
+    response.set_cookie(CSRF_COOKIE, secrets.token_urlsafe(24), httponly=False, secure=secure, samesite="lax", max_age=int(REFRESH_TOKEN_TTL.total_seconds()), path="/")
+
+
+def clear_auth_cookies(response):
+    response.delete_cookie(ACCESS_COOKIE, path="/")
+    response.delete_cookie(REFRESH_COOKIE, path="/api/auth")
+    response.delete_cookie(CSRF_COOKIE, path="/")

@@ -75,7 +75,7 @@ def test_analyze_rejects_corrupt_image():
 
 def test_analyze_requires_auth():
     png = make_png()
-    res = client.post("/api/vision/analyze", files={"image": ("p.png", png, "image/png")})
+    res = TestClient(app).post("/api/vision/analyze", files={"image": ("p.png", png, "image/png")})
     assert res.status_code == 401
 
 

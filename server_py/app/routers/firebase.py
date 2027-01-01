@@ -1,9 +1,10 @@
 import logging
 import uuid
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Response
 
 from .. import db, security, two_factor
+from ..security import issue_session_tokens, set_auth_cookies
 from ..deps import require_user
 from ..email import send_notification_email
 from ..firebase import send_push_notification, verify_firebase_token
@@ -19,7 +20,7 @@ FIREBASE_PROFILE = (
 
 
 @router.post("/signup", status_code=201)
-def firebase_signup(body: dict = Body(...)):
+def firebase_signup(response: Response, body: dict = Body(...)):
     id_token = body.get("idToken")
     name = body.get("name")
     if not id_token:
@@ -46,9 +47,10 @@ def firebase_signup(body: dict = Body(...)):
         gate = two_factor.login_gate(user)
         if gate:
             return gate
-        token = security.generate_token(user["id"])
+        tokens = issue_session_tokens(user["id"])
+        set_auth_cookies(response, tokens["token"], tokens["refreshToken"])
         user_data = db.get(f"SELECT {FIREBASE_PROFILE} FROM users WHERE id = ?", (user["id"],))
-        return {"token": token, "user": user_data}
+        return {"token": tokens["token"], "refreshToken": tokens["refreshToken"], "user": user_data}
 
     user_id = str(uuid.uuid4())
     hashed_password = security.hash_password(str(uuid.uuid4()))
@@ -66,8 +68,9 @@ def firebase_signup(body: dict = Body(...)):
     db.run("INSERT INTO wallets (user_id) VALUES (?)", (user_id,))
 
     new_user = db.get(f"SELECT {FIREBASE_PROFILE} FROM users WHERE id = ?", (user_id,))
-    token = security.generate_token(user_id)
-    return {"token": token, "user": new_user}
+    tokens = issue_session_tokens(user_id)
+    set_auth_cookies(response, tokens["token"], tokens["refreshToken"])
+    return {"token": tokens["token"], "refreshToken": tokens["refreshToken"], "user": new_user}
 
 
 @router.post("/link")

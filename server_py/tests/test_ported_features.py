@@ -162,10 +162,17 @@ def test_giftcard_brands_list():
 
 
 def test_upload_image():
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (120, 80, 40)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
     token, _ = signup("Uploader")
     res = client.post(
         "/api/upload",
-        files={"images": ("pic.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+        files={"images": ("pic.png", png_bytes, "image/png")},
         headers=auth(token),
     )
     assert res.status_code == 200, res.text

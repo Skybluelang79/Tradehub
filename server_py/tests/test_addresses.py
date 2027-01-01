@@ -44,7 +44,7 @@ second = {}
 
 
 def test_requires_authentication():
-    res = client.get("/api/addresses")
+    res = TestClient(app).get("/api/addresses")
     assert res.status_code == 401
 
 

@@ -16,21 +16,17 @@ export function AuthProvider({ children }) {
 
   useEffect(() => {
     const initAuth = async () => {
-      const token = localStorage.getItem('tradehub_token');
-      if (token) {
-        setToken(token);
-        try {
-          const data = await api.auth.me();
-          setUser(data.user);
-          setIsAuthenticated(true);
-        } catch {
-          setToken(null);
-          localStorage.removeItem('tradehub_token');
-          setUser(null);
-          setIsAuthenticated(false);
-        }
+      try {
+        const data = await api.auth.me();
+        setUser(data.user);
+        setIsAuthenticated(true);
+      } catch {
+        setToken(null);
+        setUser(null);
+        setIsAuthenticated(false);
+      } finally {
+        setIsLoading(false);
       }
-      setIsLoading(false);
     };
     const onExpired = () => {
       setUser(null);
@@ -71,8 +67,7 @@ export function AuthProvider({ children }) {
       if (data?.twoFactorEnrollRequired && data?.enrollToken) {
         return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
       }
-      setToken(data.token);
-      localStorage.setItem('tradehub_token', data.token);
+      if (data.token) setToken(data.token);
       setUser(data.user);
       setIsAuthenticated(true);
       return { success: true };
@@ -89,8 +84,7 @@ export function AuthProvider({ children }) {
     setError(null);
     try {
       const data = await api.auth.verifyTwoFactorLogin({ challengeToken, code });
-      setToken(data.token);
-      localStorage.setItem('tradehub_token', data.token);
+      if (data.token) setToken(data.token);
       setUser(data.user);
       setIsAuthenticated(true);
       return { success: true };
@@ -124,8 +118,7 @@ export function AuthProvider({ children }) {
     setIsLoading(true);
     try {
       const data = await api.auth.twoFactorEnrollConfirm({ enrollToken, code });
-      setToken(data.token);
-      localStorage.setItem('tradehub_token', data.token);
+      if (data.token) setToken(data.token);
       setUser(data.user);
       setIsAuthenticated(true);
       return { success: true, backupCodes: data.backupCodes || [] };
@@ -156,8 +149,7 @@ export function AuthProvider({ children }) {
       if (data?.twoFactorEnrollRequired && data?.enrollToken) {
         return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
       }
-      setToken(data.token);
-      localStorage.setItem('tradehub_token', data.token);
+      if (data.token) setToken(data.token);
       setUser(data.user);
       setIsAuthenticated(true);
       return { success: true };
@@ -180,8 +172,7 @@ export function AuthProvider({ children }) {
     setError(null);
     try {
       const data = await api.phoneAuth.signupVerify({ name, username, phone, code, referralCode });
-      setToken(data.token);
-      localStorage.setItem('tradehub_token', data.token);
+      if (data.token) setToken(data.token);
       setUser(data.user);
       setIsAuthenticated(true);
       return { success: true };
@@ -210,8 +201,7 @@ export function AuthProvider({ children }) {
       if (data?.twoFactorEnrollRequired && data?.enrollToken) {
         return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
       }
-      setToken(data.token);
-      localStorage.setItem('tradehub_token', data.token);
+      if (data.token) setToken(data.token);
       setUser(data.user);
       setIsAuthenticated(true);
       return { success: true };
@@ -234,8 +224,7 @@ export function AuthProvider({ children }) {
       if (data?.twoFactorEnrollRequired && data?.enrollToken) {
         return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
       }
-      setToken(data.token);
-      localStorage.setItem('tradehub_token', data.token);
+      if (data.token) setToken(data.token);
       setUser(data.user);
       setIsAuthenticated(true);
       return { success: true };
@@ -252,8 +241,7 @@ export function AuthProvider({ children }) {
     setError(null);
     try {
       const data = await api.auth.signup(userData);
-      setToken(data.token);
-      localStorage.setItem('tradehub_token', data.token);
+      if (data.token) setToken(data.token);
       setUser(data.user);
       setIsAuthenticated(true);
       return { success: true, devVerifyToken: data.devVerifyToken };
@@ -265,9 +253,9 @@ export function AuthProvider({ children }) {
     }
   }, []);
 
-  const logout = useCallback(() => {
+  const logout = useCallback(async () => {
+    try { await api.auth.logout(); } catch {}
     setToken(null);
-    localStorage.removeItem('tradehub_token');
     setUser(null);
     setIsAuthenticated(false);
     cleanupFCM();
@@ -298,7 +286,6 @@ export function AuthProvider({ children }) {
     try {
       await api.auth.deleteAccount({ password });
       setToken(null);
-      localStorage.removeItem('tradehub_token');
       setUser(null);
       setIsAuthenticated(false);
       return { success: true };
@@ -418,8 +405,7 @@ export function AuthProvider({ children }) {
       if (data?.twoFactorEnrollRequired && data?.enrollToken) {
         return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
       }
-      setToken(data.token);
-      localStorage.setItem('tradehub_token', data.token);
+      if (data.token) setToken(data.token);
       setUser(data.user);
       setIsAuthenticated(true);
       initializeFCM().catch(() => {});
@@ -451,8 +437,7 @@ export function AuthProvider({ children }) {
       if (data?.twoFactorEnrollRequired && data?.enrollToken) {
         return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
       }
-      setToken(data.token);
-      localStorage.setItem('tradehub_token', data.token);
+      if (data.token) setToken(data.token);
       setUser(data.user);
       setIsAuthenticated(true);
       initializeFCM().catch(() => {});
@@ -483,8 +468,7 @@ export function AuthProvider({ children }) {
       if (data?.twoFactorEnrollRequired && data?.enrollToken) {
         return { success: false, enrollRequired: true, enrollToken: data.enrollToken };
       }
-      setToken(data.token);
-      localStorage.setItem('tradehub_token', data.token);
+      if (data.token) setToken(data.token);
       setUser(data.user);
       setIsAuthenticated(true);
       initializeFCM().catch(() => {});

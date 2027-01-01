@@ -4,12 +4,12 @@ import logging
 import uuid
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi import Body
 
 from .. import config, db, two_factor
 from ..deps import require_user
-from ..security import generate_refresh_token, generate_token, sql_timestamp
+from ..security import generate_refresh_token, generate_token, issue_session_tokens, set_auth_cookies, sql_timestamp
 from webauthn import generate_authentication_options, generate_registration_options
 from webauthn import options_to_json
 from webauthn import verify_authentication_response, verify_registration_response
@@ -326,7 +326,7 @@ async def login_options(body: dict = Body(default={})):
 
 
 @router.post("/login/verify")
-async def login_verify(body: dict = Body(...), request: Request = None):
+async def login_verify(body: dict = Body(...), request: Request = None, http_response: Response = None):
     response = body
     expected_challenge = None
     if response and response.get("response") and response["response"].get("clientDataJSON"):
@@ -382,5 +382,7 @@ async def login_verify(body: dict = Body(...), request: Request = None):
     gate = two_factor.login_gate(user)
     if gate:
         return gate
-    token = generate_token(user["id"])
-    return {"token": token, "refreshToken": generate_refresh_token(user["id"]), "user": _public_user(user)}
+    tokens = issue_session_tokens(user["id"])
+    if http_response is not None:
+        set_auth_cookies(http_response, tokens["token"], tokens["refreshToken"])
+    return {"token": tokens["token"], "refreshToken": tokens["refreshToken"], "user": _public_user(user)}

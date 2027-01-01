@@ -102,6 +102,20 @@ async def connect(sid, environ, auth):
         raise socketio.exceptions.ConnectionRefusedError("Origin not allowed")
 
     token = (auth or {}).get("token")
+    if not token and environ:
+        from http.cookies import SimpleCookie
+
+        from .security import ACCESS_COOKIE
+
+        raw_cookie = environ.get("HTTP_COOKIE") or environ.get("http_cookie") or ""
+        jar = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+            morsel = jar.get(ACCESS_COOKIE)
+            if morsel and morsel.value:
+                token = morsel.value
+        except Exception:
+            pass
     if not token:
         raise socketio.exceptions.ConnectionRefusedError("Authentication required")
     try:

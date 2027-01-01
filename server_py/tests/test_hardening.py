@@ -254,5 +254,5 @@ def test_rate_limit_middleware_returns_429():
     ],
 )
 def test_critical_route_exists(method, path):
-    res = client.request(method, path, json={})
+    res = TestClient(app).request(method, path, json={})
     assert res.status_code != 404, f"{method} {path} is missing"

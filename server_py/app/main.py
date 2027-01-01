@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, scheduler
+from . import config, db, scheduler, security
 from .ratelimit import RateLimitMiddleware
 from .routers import (
     addresses,
@@ -98,6 +98,49 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"error": "Internal server error"})
 
 
+@app.middleware("http")
+async def csrf_protect(request: Request, call_next):
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        path = request.url.path
+        csrf_exempt = path.startswith("/api/webhooks/") or path in {
+            "/api/admin/login", "/api/auth/login", "/api/auth/signup", "/api/auth/refresh", "/api/auth/logout",
+            "/api/auth/forgot-password", "/api/auth/reset-password", "/api/auth/verify-email",
+            "/api/auth/resend-verification", "/api/auth/social", "/api/firebase/signup",
+            "/api/auth/2fa/verify-login", "/api/auth/2fa/request-email",
+            "/api/auth/2fa/enroll-setup", "/api/auth/2fa/enroll-confirm",
+            "/api/phone-auth/request-code", "/api/phone-auth/verify",
+            "/api/phone-auth/signup/request-code", "/api/phone-auth/signup/verify",
+            "/api/webauthn/login/options", "/api/webauthn/login/verify",
+        }
+        if path.startswith("/api/") and not csrf_exempt:
+            auth_cookie = request.cookies.get(security.ACCESS_COOKIE)
+            auth_header = request.headers.get("authorization")
+            if auth_cookie and not auth_header:
+                csrf_cookie = request.cookies.get(security.CSRF_COOKIE)
+                csrf_header = request.headers.get("x-csrf-token")
+                if not csrf_cookie or not csrf_header or csrf_cookie != csrf_header:
+                    return JSONResponse(status_code=403, content={"error": "Invalid CSRF token"})
+    response = await call_next(request)
+    if not request.cookies.get(security.CSRF_COOKIE):
+        response.set_cookie(security.CSRF_COOKIE, __import__("secrets").token_urlsafe(24), httponly=False, secure=config.IS_PRODUCTION, samesite="lax", path="/")
+    return response
+
+
+class SessionScopeMiddleware:
+    """Pure-ASGI per-request database session scope (same task context as endpoints)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        with db.session_scope():
+            await self.app(scope, receive, send)
+
+
+app.add_middleware(SessionScopeMiddleware)
 app.add_middleware(RateLimitMiddleware)
 
 app.add_middleware(
@@ -151,12 +194,18 @@ app.include_router(support.admin_router, prefix="/api/admin/support")
 app.include_router(ai.router, prefix="/api/ai")
 app.include_router(vision.router, prefix="/api/vision")
 
+_SAFE_INLINE_UPLOAD_EXTS = (
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+    ".mp4", ".mov", ".webm", ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".opus",
+)
+
+
 @app.middleware("http")
 async def harden_uploads(request: Request, call_next):
     response = await call_next(request)
     if request.url.path.startswith("/uploads/"):
         response.headers["X-Content-Type-Options"] = "nosniff"
-        if request.url.path.lower().endswith((".svg", ".html", ".xml")):
+        if not request.url.path.lower().endswith(_SAFE_INLINE_UPLOAD_EXTS):
             response.headers["Content-Disposition"] = "attachment"
             response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
     return response

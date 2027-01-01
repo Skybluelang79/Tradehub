@@ -66,7 +66,7 @@ def test_favorites_roundtrip():
 
 
 def test_favorites_requires_auth():
-    assert client.get("/api/items/favorites").status_code == 401
+    assert TestClient(app).get("/api/items/favorites").status_code == 401
 
 
 def test_create_item_requires_price():
@@ -205,8 +205,9 @@ def test_message_notification_created():
 
 
 def test_notifications_requires_auth():
-    assert client.get("/api/notifications").status_code == 401
-    assert client.get("/api/notifications/unread/count").status_code == 401
+    anon = TestClient(app)
+    assert anon.get("/api/notifications").status_code == 401
+    assert anon.get("/api/notifications/unread/count").status_code == 401
 
 
 def test_encrypted_message_stores_no_plaintext():

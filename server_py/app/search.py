@@ -9,6 +9,8 @@ MAX_SEARCH_TERMS = 8
 
 
 def ensure_index():
+    if db.dialect() != "sqlite":
+        return
     try:
         existing = db.get(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_fts'"

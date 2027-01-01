@@ -4,12 +4,12 @@ from datetime import timedelta
 from urllib.parse import quote
 
 import bcrypt
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi import Body
 
 from .. import config, db, two_factor
 from ..deps import require_user
-from ..security import generate_refresh_token, generate_token, sql_timestamp
+from ..security import generate_refresh_token, generate_token, issue_session_tokens, set_auth_cookies, sql_timestamp
 from ..sms import is_sms_configured, normalize_phone, send_otp_sms
 from ..validation import EMAIL_RE, raise_validation, username_error
 
@@ -138,7 +138,7 @@ async def request_code(body: dict = Body(...)):
 
 
 @router.post("/verify")
-def verify_code(body: dict = Body(...)):
+def verify_code(response: Response, body: dict = Body(...)):
     phone = normalize_phone(body.get("phone"))
     code = body.get("code")
     if not phone:
@@ -155,8 +155,9 @@ def verify_code(body: dict = Body(...)):
     gate = two_factor.login_gate(user)
     if gate:
         return gate
-    token = generate_token(user["id"])
-    return {"token": token, "refreshToken": generate_refresh_token(user["id"]), "user": _public_user(user)}
+    tokens = issue_session_tokens(user["id"])
+    set_auth_cookies(response, tokens["token"], tokens["refreshToken"])
+    return {"token": tokens["token"], "refreshToken": tokens["refreshToken"], "user": _public_user(user)}
 
 
 @router.post("/signup/request-code")
@@ -183,8 +184,8 @@ async def signup_request_code(body: dict = Body(...)):
     return payload
 
 
-@router.post("/signup/verify")
-def signup_verify(body: dict = Body(...)):
+@router.post("/signup/verify", status_code=201)
+def signup_verify(response: Response, body: dict = Body(...)):
     code = body.get("code")
     name = (body.get("name") or "").strip()
     username = (body.get("username") or "").strip()
@@ -215,7 +216,9 @@ def signup_verify(body: dict = Body(...)):
         (str(uuid.uuid4()), user_id),
     )
     user = db.get("SELECT id, name, username, email, avatar, bio, phone, verified, rating, review_count, created_at FROM users WHERE id = ?", (user_id,))
-    return {"token": generate_token(user_id), "refreshToken": generate_refresh_token(user_id), "user": user}, 201
+    tokens = issue_session_tokens(user_id)
+    set_auth_cookies(response, tokens["token"], tokens["refreshToken"])
+    return {"token": tokens["token"], "refreshToken": tokens["refreshToken"], "user": user}
 
 
 @router.post("/link")

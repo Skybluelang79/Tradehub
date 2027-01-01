@@ -64,9 +64,10 @@ def test_login_bad_password():
 
 
 def test_me_requires_token():
-    assert client.get("/api/auth/me").status_code == 401
+    anon = TestClient(app)
+    assert anon.get("/api/auth/me").status_code == 401
     assert (
-        client.get(
+        anon.get(
             "/api/auth/me", headers={"Authorization": "Bearer not-a-jwt"}
         ).status_code
         == 403
