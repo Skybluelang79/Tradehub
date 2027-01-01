@@ -44,10 +44,44 @@ def _secret(name):
 
 JWT_SECRET = _secret("JWT_SECRET")
 REFRESH_SECRET = _secret("REFRESH_SECRET")
-DB_PATH = _env("DB_PATH", str(BASE_DIR.parent / "server" / "tradehub.db"))
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+DB_BACKEND = "postgres" if DATABASE_URL.startswith(("postgresql://", "postgresql+", "postgres+")) else "sqlite"
+DB_PATH = (
+    _env("DB_PATH", str(BASE_DIR.parent / "server" / "tradehub.db"))
+    if DB_BACKEND == "sqlite"
+    else (os.environ.get("DB_PATH") or str(BASE_DIR.parent / "server" / "tradehub.db"))
+)
+
+
+def alembic_database_url():
+    if DB_BACKEND == "postgres":
+        if DATABASE_URL.startswith("postgresql://"):
+            return DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+        return DATABASE_URL
+    return "sqlite:///" + Path(DB_PATH).resolve().as_posix()
 UPLOADS_DIR = os.environ.get(
     "UPLOADS_DIR", str(BASE_DIR.parent / "server" / "uploads")
 )
+UPLOAD_IMAGE_MAX_MB = float(os.environ.get("UPLOAD_IMAGE_MAX_MB", "5"))
+UPLOAD_VIDEO_MAX_MB = float(os.environ.get("UPLOAD_VIDEO_MAX_MB", "20"))
+UPLOAD_AUDIO_MAX_MB = float(os.environ.get("UPLOAD_AUDIO_MAX_MB", "10"))
+UPLOAD_DOC_MAX_MB = float(os.environ.get("UPLOAD_DOC_MAX_MB", "20"))
+UPLOAD_ARCHIVE_MAX_MB = float(os.environ.get("UPLOAD_ARCHIVE_MAX_MB", "20"))
+S3_BUCKET = os.environ.get("S3_BUCKET", "")
+STORAGE_BACKEND = os.environ.get("STORAGE_BACKEND", "").strip().lower() or ("s3" if S3_BUCKET else "local")
+S3_REGION = (
+    os.environ.get("S3_REGION")
+    or os.environ.get("AWS_DEFAULT_REGION")
+    or os.environ.get("AWS_REGION")
+    or "us-east-1"
+)
+S3_ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL", "")
+S3_PUBLIC_URL = os.environ.get("S3_PUBLIC_URL", "")
+S3_ACCESS_KEY_ID = os.environ.get("S3_ACCESS_KEY_ID") or os.environ.get("AWS_ACCESS_KEY_ID", "")
+S3_SECRET_ACCESS_KEY = os.environ.get("S3_SECRET_ACCESS_KEY") or os.environ.get("AWS_SECRET_ACCESS_KEY", "")
+S3_PREFIX = os.environ.get("S3_PREFIX", "uploads").strip("/")
 
 AZURE_DOC_INTELLIGENCE_ENDPOINT = os.environ.get("AZURE_DOC_INTELLIGENCE_ENDPOINT", "")
 AZURE_DOC_INTELLIGENCE_KEY = os.environ.get("AZURE_DOC_INTELLIGENCE_KEY", "")
@@ -141,6 +175,11 @@ FIREBASE_PRIVATE_KEY = os.environ.get("FIREBASE_PRIVATE_KEY", "")
 FIREBASE_SERVICE_ACCOUNT = os.environ.get("FIREBASE_SERVICE_ACCOUNT", "")
 FIREBASE_STORAGE = os.environ.get("FIREBASE_STORAGE", "false").lower() == "true"
 FIREBASE_STORAGE_BUCKET = os.environ.get("FIREBASE_STORAGE_BUCKET", "")
+
+# Social login
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "")
+FACEBOOK_APP_ID = os.environ.get("FACEBOOK_APP_ID", "")
+FACEBOOK_APP_SECRET = os.environ.get("FACEBOOK_APP_SECRET", "")
 
 USE_BLOB = (
     os.environ.get("NETLIFY") == "true"

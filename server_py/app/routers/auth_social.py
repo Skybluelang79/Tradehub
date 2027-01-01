@@ -1,12 +1,11 @@
-import logging
-import os
+﻿import logging
 import uuid
 
 import httpx
 import jwt
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Response
 
-from .. import db, security, two_factor
+from .. import config, db, security, two_factor
 
 logger = logging.getLogger("tradehub")
 
@@ -20,7 +19,7 @@ _firebase_jwk_client = None
 
 def _firebase_profile(token: str) -> dict:
     global _firebase_jwk_client
-    project_id = os.environ.get("FIREBASE_PROJECT_ID", "")
+    project_id = config.FIREBASE_PROJECT_ID
     if not project_id:
         raise HTTPException(status_code=503, detail={"error": "Firebase login is not configured"})
 
@@ -57,7 +56,7 @@ def _firebase_profile(token: str) -> dict:
 
 def _provider_profile(provider: str, token: str) -> dict:
     if provider == "google":
-        client_id = os.environ.get("GOOGLE_CLIENT_ID", "")
+        client_id = config.GOOGLE_CLIENT_ID
         if not client_id:
             raise HTTPException(status_code=503, detail={"error": "Google login is not configured"})
 
@@ -90,8 +89,8 @@ def _provider_profile(provider: str, token: str) -> dict:
             "verified": 1 if data.get("email_verified") else 0,
         }
 
-    app_id = os.environ.get("FACEBOOK_APP_ID", "")
-    app_secret = os.environ.get("FACEBOOK_APP_SECRET", "")
+    app_id = config.FACEBOOK_APP_ID
+    app_secret = config.FACEBOOK_APP_SECRET
     if not app_id or not app_secret:
         raise HTTPException(status_code=503, detail={"error": "Facebook login is not configured"})
 
@@ -137,7 +136,7 @@ def _ensure_subscription(user_id: str) -> None:
 
 
 @router.post("/social")
-def social_login(body: dict = Body(...)):
+def social_login(response: Response, body: dict = Body(...)):
     provider = (body.get("provider") or "").lower()
     token = body.get("token")
     via = str(body.get("via") or body.get("mode") or "").lower()
@@ -179,7 +178,8 @@ def social_login(body: dict = Body(...)):
     gate = two_factor.login_gate(user)
     if gate:
         return gate
-    token_out = security.generate_token(user["id"])
-    refresh_token = security.generate_refresh_token(user["id"])
+    tokens = security.issue_session_tokens(user["id"])
+    security.set_auth_cookies(response, tokens["token"], tokens["refreshToken"])
     two_factor.strip_secrets(user)
-    return {"token": token_out, "refreshToken": refresh_token, "user": user}
+    return {"token": tokens["token"], "refreshToken": tokens["refreshToken"], "user": user}
+
