@@ -219,6 +219,21 @@ def apply():
     ensure_column("returns", "resolution_note", "TEXT DEFAULT ''")
     ensure_column("returns", "updated_at", "TEXT DEFAULT (datetime('now'))")
     ensure_column("returns", "shipping_label_url", "TEXT DEFAULT ''")
+    ensure_column("disputes", "evidence_deadline", "TEXT")
+    db.exec(
+        """
+        CREATE TABLE IF NOT EXISTS dispute_evidence (
+          id TEXT PRIMARY KEY,
+          dispute_id TEXT NOT NULL,
+          submitted_by TEXT NOT NULL,
+          type TEXT DEFAULT 'text',
+          content TEXT DEFAULT '',
+          url TEXT DEFAULT '',
+          created_at TEXT DEFAULT (datetime('now'))
+        );
+        """
+    )
+    db.exec("CREATE INDEX IF NOT EXISTS idx_dispute_evidence_dispute ON dispute_evidence(dispute_id, created_at)")
     ensure_column("orders", "shipping_address_json", "TEXT DEFAULT '{}'")
     ensure_column("orders", "billing_address_json", "TEXT DEFAULT '{}'")
     ensure_column("orders", "payment_method", "TEXT DEFAULT ''")

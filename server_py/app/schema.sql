@@ -355,6 +355,17 @@ CREATE TABLE IF NOT EXISTS disputes (
   resolution TEXT DEFAULT '',
   resolved_by TEXT,
   resolved_at TEXT,
+  evidence_deadline TEXT,
+  created_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS dispute_evidence (
+  id TEXT PRIMARY KEY,
+  dispute_id TEXT NOT NULL,
+  submitted_by TEXT NOT NULL,
+  type TEXT DEFAULT 'text',
+  content TEXT DEFAULT '',
+  url TEXT DEFAULT '',
   created_at TEXT DEFAULT (datetime('now'))
 );
 

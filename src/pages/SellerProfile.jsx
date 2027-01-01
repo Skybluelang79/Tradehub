@@ -61,6 +61,8 @@ export default function SellerProfile({ userId, onClose, onItemOpen }) {
   const [following, setFollowing] = useState(false);
   const [followerCount, setFollowerCount] = useState(0);
   const [followBusy, setFollowBusy] = useState(false);
+  const [blocked, setBlocked] = useState(false);
+  const [blockBusy, setBlockBusy] = useState(false);
   const [showAllReviews, setShowAllReviews] = useState(false);
 
   useEffect(() => {
@@ -84,6 +86,15 @@ export default function SellerProfile({ userId, onClose, onItemOpen }) {
       });
     return () => { cancelled = true; };
   }, [userId]);
+
+  useEffect(() => {
+    if (!userId || !isAuthenticated) { setBlocked(false); return; }
+    let cancelled = false;
+    api.blocking.check(userId)
+      .then((res) => { if (!cancelled) setBlocked(!!res.blocked); })
+      .catch(() => { if (!cancelled) setBlocked(false); });
+    return () => { cancelled = true; };
+  }, [userId, isAuthenticated]);
 
   const toggleFollow = useCallback(async () => {
     if (!isAuthenticated) {
@@ -113,6 +124,38 @@ export default function SellerProfile({ userId, onClose, onItemOpen }) {
     addConversation(null, userId);
     setActiveTab('chat');
     if (onClose) onClose();
+  };
+
+  const toggleBlock = async () => {
+    if (!isAuthenticated) {
+      window.dispatchEvent(new CustomEvent('openAuthModal', { detail: 'login' }));
+      return;
+    }
+    setBlockBusy(true);
+    try {
+      const res = blocked ? await api.blocking.unblock(userId) : await api.blocking.block(userId);
+      setBlocked(!!res.blocked);
+      addToast(res.blocked ? `Blocked ${profile?.user?.name || 'user'}` : `Unblocked ${profile?.user?.name || 'user'}`, 'success');
+    } catch (err) {
+      addToast(err.message || 'Could not update block', 'error');
+    } finally {
+      setBlockBusy(false);
+    }
+  };
+
+  const reportSeller = async () => {
+    if (!isAuthenticated) {
+      window.dispatchEvent(new CustomEvent('openAuthModal', { detail: 'login' }));
+      return;
+    }
+    const reason = window.prompt('Why are you reporting this seller?');
+    if (!reason || !reason.trim()) return;
+    try {
+      await api.reports.reportUser({ userId, reason: reason.trim() });
+      addToast('Report submitted. Our team will review it.', 'success');
+    } catch (err) {
+      addToast(err.message || 'Could not submit report', 'error');
+    }
   };
 
   const handleItemClick = (item) => {
@@ -228,7 +271,7 @@ export default function SellerProfile({ userId, onClose, onItemOpen }) {
                   onClick={toggleFollow}
                   disabled={followBusy}
                 >
-                  {followBusy ? '…' : following ? 'Following' : 'Follow'}
+                  {followBusy ? '...' : following ? 'Following' : 'Follow'}
                 </button>
                 <button className="seller-profile-message" onClick={handleMessage}>
                   Message
@@ -245,6 +288,12 @@ export default function SellerProfile({ userId, onClose, onItemOpen }) {
                     Visit store
                   </button>
                 )}
+                <button className="seller-profile-message" onClick={reportSeller}>
+                  Report
+                </button>
+                <button className="seller-profile-message" onClick={toggleBlock} disabled={blockBusy}>
+                  {blockBusy ? '...' : blocked ? 'Unblock' : 'Block'}
+                </button>
               </div>
             </div>
 

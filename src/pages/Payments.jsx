@@ -292,8 +292,9 @@ export default function Payments() {
     setEvidenceBusy(true);
     try {
       const res = await api.upload.single(file);
-      if (!res?.file?.url) throw new Error('Upload failed');
-      setEvidenceUrl(res.file.url);
+      const url = res?.file?.url || res?.url;
+      if (!url) throw new Error('Upload failed');
+      setEvidenceUrl(url);
       addToast('Evidence attached', 'success');
     } catch (err) {
       addToast(err.message || 'Could not upload evidence', 'error');

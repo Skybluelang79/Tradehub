@@ -184,9 +184,10 @@ export default function Profile() {
   const SETTINGS_TABS = [
     { id: 'general', label: 'General', icon: '⚙' },
     { id: 'notifications', label: 'Notifications', icon: '🔔' },
-    { id: 'security', label: 'Security', icon: '🔐' },
+    { id: 'security', label: 'Security', icon: '🔒' },
+    { id: 'addresses', label: 'Addresses', icon: '📍' },
     { id: 'store', label: 'Store', icon: '🏪' },
-    { id: 'preferences', label: 'Preferences', icon: '✨' },
+    { id: 'preferences', label: 'Preferences', icon: '⚙' },
     { id: 'searches', label: 'Saved Searches', icon: '🔍' },
   ];
   const [settingsTab, setSettingsTab] = useState('general');
@@ -244,6 +245,10 @@ export default function Profile() {
   const [storeSettings, setStoreSettings] = useState({ slug: '', banner: '', description: '' });
   const [storeBusy, setStoreBusy] = useState(false);
   const [storeBannerUploading, setStoreBannerUploading] = useState(false);
+  const [addresses, setAddresses] = useState([]);
+  const [addressBusy, setAddressBusy] = useState(false);
+  const [editingAddressId, setEditingAddressId] = useState(null);
+  const [addressForm, setAddressForm] = useState({ label: 'Home', full_name: '', phone: '', line1: '', line2: '', city: '', region: '', postal_code: '', country: 'NG' });
 
   const loadSecurity = useCallback(async () => {
     const [keys, twoFactorStatus] = await Promise.all([
@@ -302,6 +307,89 @@ export default function Profile() {
       .catch(() => {});
     return () => { cancelled = true; };
   }, [showSettingsModal, settingsTab]);
+
+  const loadAddresses = useCallback(async () => {
+    try {
+      const res = await api.addresses.list();
+      setAddresses(res.addresses || []);
+    } catch {
+      setAddresses([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (showSettingsModal && settingsTab === 'addresses') loadAddresses();
+  }, [showSettingsModal, settingsTab, loadAddresses]);
+
+  const resetAddressForm = () => {
+    setEditingAddressId(null);
+    setAddressForm({ label: 'Home', full_name: '', phone: '', line1: '', line2: '', city: '', region: '', postal_code: '', country: 'NG' });
+  };
+
+  const saveAddress = async () => {
+    if (!addressForm.full_name.trim() || !addressForm.line1.trim() || !addressForm.city.trim()) {
+      addToast('Full name, address line 1, and city are required', 'error');
+      return;
+    }
+    setAddressBusy(true);
+    try {
+      if (editingAddressId) {
+        await api.addresses.update(editingAddressId, addressForm);
+        addToast('Address updated', 'success');
+      } else {
+        await api.addresses.create(addressForm);
+        addToast('Address added', 'success');
+      }
+      resetAddressForm();
+      await loadAddresses();
+    } catch (err) {
+      addToast(err.message || 'Could not save address', 'error');
+    } finally {
+      setAddressBusy(false);
+    }
+  };
+
+  const editAddress = (addr) => {
+    setEditingAddressId(addr.id);
+    setAddressForm({
+      label: addr.label || 'Home',
+      full_name: addr.full_name || '',
+      phone: addr.phone || '',
+      line1: addr.line1 || '',
+      line2: addr.line2 || '',
+      city: addr.city || '',
+      region: addr.region || '',
+      postal_code: addr.postal_code || '',
+      country: addr.country || 'NG',
+    });
+  };
+
+  const removeAddress = async (id) => {
+    setAddressBusy(true);
+    try {
+      await api.addresses.remove(id);
+      if (editingAddressId === id) resetAddressForm();
+      await loadAddresses();
+      addToast('Address removed', 'success');
+    } catch (err) {
+      addToast(err.message || 'Could not remove address', 'error');
+    } finally {
+      setAddressBusy(false);
+    }
+  };
+
+  const makeDefaultAddress = async (id) => {
+    setAddressBusy(true);
+    try {
+      await api.addresses.setDefault(id);
+      await loadAddresses();
+      addToast('Default address updated', 'success');
+    } catch (err) {
+      addToast(err.message || 'Could not update default address', 'error');
+    } finally {
+      setAddressBusy(false);
+    }
+  };
 
   const startTwoFactorSetup = async () => {
     setTwoFactorBusy(true);
@@ -1904,6 +1992,82 @@ export default function Profile() {
               </button>
             )}
 
+          </div>
+        )}
+
+        {settingsTab === 'addresses' && (
+          <div className="settings-list">
+            <div className="settings-group-title">Saved Addresses</div>
+            {addresses.length === 0 ? (
+              <div className="setting-item">
+                <div className="setting-icon"><MapPinIcon size={20} /></div>
+                <div className="setting-text">
+                  <div className="setting-title">No addresses yet</div>
+                  <div className="setting-desc">Add a shipping address for faster checkout.</div>
+                </div>
+              </div>
+            ) : (
+              addresses.map((addr) => (
+                <div key={addr.id} className="setting-item" style={{ alignItems: 'flex-start' }}>
+                  <div className="setting-icon"><MapPinIcon size={20} /></div>
+                  <div className="setting-text">
+                    <div className="setting-title">
+                      {addr.label || 'Address'} {addr.is_default ? <span className="verified-badge" style={{ marginLeft: 8 }}>Default</span> : null}
+                    </div>
+                    <div className="setting-desc">
+                      {[addr.full_name, addr.line1, addr.line2, addr.city, addr.region, addr.postal_code, addr.country].filter(Boolean).join(', ')}
+                    </div>
+                  </div>
+                  <div className="payout-actions" style={{ gap: 8 }}>
+                    {!addr.is_default && <button className="auth-link-btn" onClick={() => makeDefaultAddress(addr.id)} disabled={addressBusy}>Default</button>}
+                    <button className="auth-link-btn" onClick={() => editAddress(addr)} disabled={addressBusy}>Edit</button>
+                    <button className="delete-search-btn" onClick={() => removeAddress(addr.id)} disabled={addressBusy} aria-label="Delete address"><TrashIcon size={16} /></button>
+                  </div>
+                </div>
+              ))
+            )}
+
+            <div className="settings-group-title">{editingAddressId ? 'Edit Address' : 'Add Address'}</div>
+            <div className="form-group">
+              <label>Label</label>
+              <div className="input-wrapper"><input value={addressForm.label} onChange={(e) => setAddressForm((p) => ({ ...p, label: e.target.value }))} placeholder="Home / Work" /></div>
+            </div>
+            <div className="form-group">
+              <label>Full name</label>
+              <div className="input-wrapper"><input value={addressForm.full_name} onChange={(e) => setAddressForm((p) => ({ ...p, full_name: e.target.value }))} /></div>
+            </div>
+            <div className="form-group">
+              <label>Phone</label>
+              <div className="input-wrapper"><input value={addressForm.phone} onChange={(e) => setAddressForm((p) => ({ ...p, phone: e.target.value }))} /></div>
+            </div>
+            <div className="form-group">
+              <label>Address line 1</label>
+              <div className="input-wrapper"><input value={addressForm.line1} onChange={(e) => setAddressForm((p) => ({ ...p, line1: e.target.value }))} /></div>
+            </div>
+            <div className="form-group">
+              <label>Address line 2</label>
+              <div className="input-wrapper"><input value={addressForm.line2} onChange={(e) => setAddressForm((p) => ({ ...p, line2: e.target.value }))} /></div>
+            </div>
+            <div className="form-group">
+              <label>City</label>
+              <div className="input-wrapper"><input value={addressForm.city} onChange={(e) => setAddressForm((p) => ({ ...p, city: e.target.value }))} /></div>
+            </div>
+            <div className="form-group">
+              <label>Region / State</label>
+              <div className="input-wrapper"><input value={addressForm.region} onChange={(e) => setAddressForm((p) => ({ ...p, region: e.target.value }))} /></div>
+            </div>
+            <div className="form-group">
+              <label>Postal code</label>
+              <div className="input-wrapper"><input value={addressForm.postal_code} onChange={(e) => setAddressForm((p) => ({ ...p, postal_code: e.target.value }))} /></div>
+            </div>
+            <div className="form-group">
+              <label>Country</label>
+              <div className="input-wrapper"><input value={addressForm.country} onChange={(e) => setAddressForm((p) => ({ ...p, country: e.target.value.toUpperCase() }))} maxLength={2} /></div>
+            </div>
+            <div className="payout-actions" style={{ justifyContent: 'flex-end' }}>
+              {editingAddressId && <button className="auth-link-btn" onClick={resetAddressForm} disabled={addressBusy}>Cancel</button>}
+              <button className="auth-passkey-btn" onClick={saveAddress} disabled={addressBusy}>{addressBusy ? <span className="loading-spinner"></span> : editingAddressId ? 'Save address' : 'Add address'}</button>
+            </div>
           </div>
         )}
 

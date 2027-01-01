@@ -1,20 +1,23 @@
-const HOSTED_API_URL = 'https://tradehub-0ubw.onrender.com/api';
+﻿const HOSTED_API_URL = 'https://tradehub-0ubw.onrender.com/api';
 const IS_GITHUB_PAGES = typeof window !== 'undefined' && /(^|\.)github\.io$/i.test(window.location.hostname);
 const API_BASE = import.meta.env.VITE_API_URL || (IS_GITHUB_PAGES ? HOSTED_API_URL : '/api');
 
-let authToken = localStorage.getItem('tradehub_token') || null;
+let authToken = null;
+let refreshPromise = null;
+
+try { localStorage.removeItem('tradehub_token'); } catch {}
 
 function setToken(token) {
-  authToken = token;
-  if (token) {
-    localStorage.setItem('tradehub_token', token);
-  } else {
-    localStorage.removeItem('tradehub_token');
-  }
+  authToken = token || null;
 }
 
 function getToken() {
   return authToken;
+}
+
+function getCsrfToken() {
+  const m = document.cookie.match(/(?:^|; )th_csrf=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
 }
 
 function newCheckoutKey() {
@@ -26,38 +29,53 @@ function checkoutHeaders(key) {
   return key ? { 'Idempotency-Key': key } : {};
 }
 
-async function request(path, options = {}) {
+async function refreshSession() {
+  if (!refreshPromise) {
+    refreshPromise = fetch(`${API_BASE}/auth/refresh`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken() },
+      body: JSON.stringify({}),
+    }).then(async (res) => {
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error((data && data.error) || 'Session refresh failed');
+      if (data?.token) setToken(data.token);
+      return data;
+    }).finally(() => { refreshPromise = null; });
+  }
+  return refreshPromise;
+}
+
+async function request(path, options = {}, retried = false) {
   const headers = { 'Content-Type': 'application/json', ...options.headers };
-  const token = options.asAdmin
-    ? (localStorage.getItem('tradehub_admin_token') || null)
-    : authToken;
+  const isAdmin = !!options.asAdmin;
+  const token = isAdmin ? (localStorage.getItem('tradehub_admin_token') || null) : authToken;
   if (token) headers['Authorization'] = `Bearer ${token}`;
-
-  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
-
-  // A non-JSON body (empty response, HTML gateway error, timeout page) must not
-  // be reported as a successful payload; fall back to null so the status check
-  // below surfaces the real HTTP error instead of a JSON parse exception.
-  const text = await res.text();
-  let data = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = null;
-    }
+  const method = (options.method || 'GET').toUpperCase();
+  if (!isAdmin && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    const csrf = getCsrfToken();
+    if (csrf) headers['X-CSRF-Token'] = csrf;
   }
 
+  const res = await fetch(`${API_BASE}${path}`, { credentials: options.credentials || 'include', ...options, headers });
+  const text = await res.text();
+  let data = null;
+  if (text) { try { data = JSON.parse(text); } catch { data = null; } }
+
   if (!res.ok) {
-    // Only 401 means "this credential is no longer usable". 403 means the
-    // request was refused (demoted, restricted, wrong role) -- that is a
-    // per-request error, not a dead session, and clearing the token here is
-    // what used to sign the admin out of the whole panel.
-    if (options.asAdmin && res.status === 401) {
+    if (isAdmin && res.status === 401) {
       localStorage.removeItem('tradehub_admin_token');
       window.dispatchEvent(new CustomEvent('adminSessionExpired'));
     }
-    if (!options.asAdmin && !options.skipAuthHandling && res.status === 401 && token) {
+    if (!isAdmin && !options.skipAuthHandling && res.status === 401 && !retried && !path.startsWith('/auth/refresh') && !path.startsWith('/auth/login') && !path.startsWith('/auth/signup')) {
+      try {
+        await refreshSession();
+        return request(path, options, true);
+      } catch {
+        setToken(null);
+        window.dispatchEvent(new CustomEvent('authSessionExpired'));
+      }
+    } else if (!isAdmin && !options.skipAuthHandling && res.status === 401 && token) {
       setToken(null);
       window.dispatchEvent(new CustomEvent('authSessionExpired'));
     }
@@ -120,6 +138,27 @@ async function adminUpload(path, file) {
   return data;
 }
 
+async function authedFetch(path, options = {}, retried = false) {
+  const headers = { ...(options.headers || {}) };
+  const method = (options.method || 'GET').toUpperCase();
+  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    const csrf = getCsrfToken();
+    if (csrf) headers['X-CSRF-Token'] = csrf;
+  }
+  const res = await fetch(`${API_BASE}${path}`, { ...options, method, headers, credentials: 'include' });
+  if (res.status === 401 && !retried) {
+    try {
+      await refreshSession();
+      return authedFetch(path, options, true);
+    } catch {
+      setToken(null);
+      window.dispatchEvent(new CustomEvent('authSessionExpired'));
+    }
+  }
+  return res;
+}
+
 export { setToken, getToken, newCheckoutKey };
 
 export const api = {
@@ -127,6 +166,8 @@ export const api = {
   auth: {
     signup: (data) => request('/auth/signup', { method: 'POST', body: JSON.stringify(data) }),
     login: (data) => request('/auth/login', { method: 'POST', body: JSON.stringify(data) }),
+    refresh: () => request('/auth/refresh', { method: 'POST', body: JSON.stringify({}) }),
+    logout: () => request('/auth/logout', { method: 'POST', body: JSON.stringify({}) }),
     social: (data) => request('/auth/social', { method: 'POST', body: JSON.stringify(data) }),
     firebaseSignup: (data) => request('/firebase/signup', { method: 'POST', body: JSON.stringify(data) }),
     firebaseLink: (data) => request('/firebase/link', { method: 'POST', body: JSON.stringify(data) }),
@@ -406,6 +447,14 @@ export const api = {
     create: (data) => request('/reports', { method: 'POST', body: JSON.stringify(data) }),
     list: () => request('/reports'),
     resolve: (id, action) => request(`/reports/${id}/resolve`, { method: 'PUT', body: JSON.stringify({ action }) }),
+    reportUser: (data) => request('/reports/user', { method: 'POST', body: JSON.stringify(data) }),
+  },
+
+  blocking: {
+    block: (userId) => request('/block', { method: 'POST', body: JSON.stringify({ userId }) }),
+    unblock: (userId) => request('/unblock', { method: 'POST', body: JSON.stringify({ userId }) }),
+    list: () => request('/blocked'),
+    check: (userId) => request(`/check/${userId}`),
   },
 
   support: {
@@ -520,9 +569,8 @@ restore: (data) => adminRequest('/admin/backup', { method: 'POST', body: JSON.st
         try { file = await compressImage(f, { maxWidth: 1280, maxHeight: 1280, quality: 0.82 }); } catch {}
         formData.append('images', file);
       }
-      const r = await fetch(`${API_BASE}/upload`, {
+      const r = await authedFetch('/upload', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${authToken}` },
         body: formData,
       });
       const data = await r.json().catch(() => ({}));
@@ -535,21 +583,20 @@ restore: (data) => adminRequest('/admin/backup', { method: 'POST', body: JSON.st
       let out = file;
       try { out = await compressImage(file, { maxWidth: 1280, maxHeight: 1280, quality: 0.82 }); } catch {}
       formData.append('image', out);
-      const r = await fetch(`${API_BASE}/upload/single`, {
+      const r = await authedFetch('/upload/single', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${authToken}` },
         body: formData,
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || `Upload failed: ${r.status}`);
       return data;
     },
-    chatAttachment: async (file) => {
+    chatAttachment: async (file, { encrypted = false } = {}) => {
       const formData = new FormData();
       formData.append('file', file);
-      return fetch(`${API_BASE}/upload/attachment`, {
+      const qs = encrypted ? '?encrypted=true' : '';
+      return authedFetch(`/upload/attachment${qs}`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${authToken}` },
         body: formData,
       }).then(async (r) => {
         const data = await r.json();
@@ -566,3 +613,4 @@ restore: (data) => adminRequest('/admin/backup', { method: 'POST', body: JSON.st
 };
 
 export default api;
+

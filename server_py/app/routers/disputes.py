@@ -1,5 +1,6 @@
 import logging
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Body, Depends, HTTPException
 
@@ -13,6 +14,36 @@ from .payments import get_fee_rate_for_seller, get_wallet, refund_txn
 logger = logging.getLogger("tradehub")
 
 router = APIRouter()
+
+EVIDENCE_WINDOW_HOURS = 72
+
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
+def _parse_db_time(value):
+    if not value:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                dt = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 @router.post("", status_code=201)
@@ -54,14 +85,26 @@ def create_dispute(body: dict = Body(...), user: dict = Depends(require_user)):
         )
 
     dispute_id = str(uuid.uuid4())
+    evidence_deadline = (_utc_now() + timedelta(hours=EVIDENCE_WINDOW_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
     db.run(
-        "INSERT INTO disputes (id, transaction_id, opened_by, reason, description) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (dispute_id, transaction_id, user["id"], reason, description or ""),
+        "INSERT INTO disputes (id, transaction_id, opened_by, reason, description, evidence_deadline) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (dispute_id, transaction_id, user["id"], reason, description or "", evidence_deadline),
+    )
+    db.run(
+        "UPDATE transactions SET status = 'disputed' WHERE id = ? AND status = 'pending'",
+        (transaction_id,),
     )
 
     dispute = db.get("SELECT * FROM disputes WHERE id = ?", (dispute_id,))
-    return {"dispute": dispute}
+    notify(
+        txn["seller_id"] if txn["buyer_id"] == user["id"] else txn["buyer_id"],
+        "system",
+        "Dispute opened",
+        f"A dispute was opened for \"{txn['item_title']}\". You can submit evidence in Payments.",
+        f'{{"disputeId":"{dispute_id}","transactionId":"{transaction_id}"}}',
+    )
+    return {"dispute": dispute, "evidenceWindowHours": EVIDENCE_WINDOW_HOURS}
 
 
 @router.get("")
@@ -92,7 +135,7 @@ def list_disputes(user: dict = Depends(require_user)):
 @router.get("/{dispute_id}")
 def get_dispute(dispute_id: str, user: dict = Depends(require_user)):
     dispute = db.get(
-        "SELECT d.*, t.item_title FROM disputes d "
+        "SELECT d.*, t.item_title, t.amount, t.currency, t.buyer_id, t.seller_id FROM disputes d "
         "JOIN transactions t ON d.transaction_id = t.id "
         "WHERE d.id = ?",
         (dispute_id,),
@@ -104,7 +147,67 @@ def get_dispute(dispute_id: str, user: dict = Depends(require_user)):
     if txn["buyer_id"] != user["id"] and txn["seller_id"] != user["id"] and not user.get("isAdmin"):
         raise HTTPException(status_code=403, detail={"error": "Not authorized"})
 
-    return {"dispute": dispute}
+    evidence = db.all(
+        "SELECT e.*, u.name AS submitted_by_name FROM dispute_evidence e "
+        "LEFT JOIN users u ON u.id = e.submitted_by "
+        "WHERE e.dispute_id = ? ORDER BY e.created_at ASC",
+        (dispute_id,),
+    )
+    deadline = _parse_db_time(dispute.get("evidence_deadline"))
+    return {
+        "dispute": dispute,
+        "evidence": evidence,
+        "evidenceWindowOpen": bool(deadline and deadline > _utc_now() and dispute.get("status") == "open"),
+    }
+
+
+@router.post("/{dispute_id}/evidence", status_code=201)
+def add_evidence(dispute_id: str, body: dict = Body(...), user: dict = Depends(require_user)):
+    dispute = db.get(
+        "SELECT d.*, t.item_title, t.buyer_id, t.seller_id FROM disputes d "
+        "JOIN transactions t ON t.id = d.transaction_id WHERE d.id = ?",
+        (dispute_id,),
+    )
+    if not dispute:
+        raise HTTPException(status_code=404, detail={"error": "Dispute not found"})
+    if user["id"] not in (dispute["buyer_id"], dispute["seller_id"]) and not user.get("isAdmin"):
+        raise HTTPException(status_code=403, detail={"error": "Not authorized"})
+    if dispute["status"] != "open":
+        raise HTTPException(status_code=400, detail={"error": "This dispute is already resolved"})
+    deadline = _parse_db_time(dispute.get("evidence_deadline"))
+    if deadline and deadline <= _utc_now():
+        raise HTTPException(status_code=400, detail={"error": "The evidence window has closed"})
+
+    content = str(body.get("content") or "").strip()
+    url = str(body.get("url") or "").strip()
+    kind = str(body.get("type") or ("image" if url else "text")).strip().lower()
+    if kind not in ("text", "image", "file"):
+        kind = "text"
+    if not content and not url:
+        raise HTTPException(status_code=400, detail={"error": "Evidence content or file is required"})
+    if len(content) > 2000:
+        raise HTTPException(status_code=400, detail={"error": "Evidence is too long"})
+
+    evidence_id = str(uuid.uuid4())
+    db.run(
+        "INSERT INTO dispute_evidence (id, dispute_id, submitted_by, type, content, url) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (evidence_id, dispute_id, user["id"], kind, content, url),
+    )
+    row = db.get(
+        "SELECT e.*, u.name AS submitted_by_name FROM dispute_evidence e "
+        "LEFT JOIN users u ON u.id = e.submitted_by WHERE e.id = ?",
+        (evidence_id,),
+    )
+    other = dispute["seller_id"] if user["id"] == dispute["buyer_id"] else dispute["buyer_id"]
+    notify(
+        other,
+        "system",
+        "Dispute evidence added",
+        f"New evidence was added to the dispute for \"{dispute['item_title']}\".",
+        f'{{"disputeId":"{dispute_id}"}}',
+    )
+    return {"evidence": row}
 
 
 @router.put("/{dispute_id}/resolve")
