@@ -9,7 +9,7 @@ function Terms() {
       <LegalHeader title="Terms of Service" />
       <div className="legal-doc">
         <h1 className="legal-doc-title">Terms of Service</h1>
-        <p className="legal-doc-updated">Draft version. Last updated: 27 November 2026.</p>
+        <p className="legal-doc-updated">Draft version. Last updated: 1 January 2027.</p>
         <DraftNotice />
 
         <LegalSection title="1. Who these terms apply to">

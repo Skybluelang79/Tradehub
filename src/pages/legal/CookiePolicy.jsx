@@ -1,4 +1,4 @@
-import { DraftNotice, LegalHeader, LegalSection } from './LegalShell';
+﻿import { DraftNotice, LegalHeader, LegalSection } from './LegalShell';
 import { useLegalMount } from './legalRoutes';
 
 function CookiePolicy() {
@@ -9,7 +9,7 @@ function CookiePolicy() {
       <LegalHeader title="Cookie Policy" />
       <div className="legal-doc">
         <h1 className="legal-doc-title">Cookie Policy</h1>
-        <p className="legal-doc-updated">Last updated: 11 November 2026.</p>
+        <p className="legal-doc-updated">Last updated: 1 January 2027.</p>
         <DraftNotice />
 
         <LegalSection title="1. Cookies and similar storage">
@@ -21,8 +21,8 @@ function CookiePolicy() {
           </p>
           <p>
             Some of this storage is essential for the site to work, for example keeping you signed
-            in. Other storage is optional and is used to remember your preferences or to understand
-            how the site is used.
+            in and protecting your session. Other storage is optional and is used to remember your
+            preferences or to understand how the site is used.
           </p>
         </LegalSection>
 
@@ -30,15 +30,15 @@ function CookiePolicy() {
           <h3 className="legal-h3">Strictly necessary</h3>
           <p>
             These are required to run the site and cannot be switched off through our banner. They
-            include the sign-in token that keeps you logged in, security and fraud-prevention data,
+            include the sign-in session cookies, CSRF protection, security and fraud-prevention data,
             and the record of your cookie choices.
           </p>
 
           <h3 className="legal-h3">Preferences</h3>
           <p>
             These remember choices you make, such as your theme, language, recently viewed listings,
-            recent searches, and chat encryption keys stored on your device. Turning them off means
-            those choices are not remembered between visits.
+            recent searches, and chat/encryption-related data stored on your device. Turning them off
+            means those choices are not remembered between visits.
           </p>
 
           <h3 className="legal-h3">Analytics</h3>
@@ -106,7 +106,7 @@ function CookiePolicy() {
         <LegalSection title="6. How long storage lasts">
           <p>
             Some storage lasts only for your current visit, and some remains until it expires or you
-            clear it. The sign-in token stays until it expires or you sign out. Preference and consent
+            clear it. Session cookies stay until they expire or you sign out. Preference and consent
             choices stay until you change them or clear your browser data. You can remove everything
             by clearing site data for TradeHub in your browser.
           </p>
